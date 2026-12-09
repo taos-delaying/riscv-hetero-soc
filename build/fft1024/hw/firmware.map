@@ -1,0 +1,114 @@
+Archive member included to satisfy reference by file (symbol)
+
+/home/taoshuo/riscv-hetero-soc/build/fft1024/hw/libfft1024_q15.a(fft1024_backend.o)
+                              /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o (fft1024_q15)
+
+Discarded input sections
+
+ .text          0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/start.o
+ .data          0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/start.o
+ .bss           0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/start.o
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/start.o
+ .text          0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+ .data          0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+ .bss           0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+ .comment       0x0000000000000000       0x34 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+ .text          0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+ .data          0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+ .bss           0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+ .text.memcpy   0x0000000000000000       0x24 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+ .text.memset   0x0000000000000000       0x20 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+ .text.memmove  0x0000000000000000       0x4c /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+ .text.memcmp   0x0000000000000000       0x34 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+ .comment       0x0000000000000000       0x34 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+ .text          0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/libfft1024_q15.a(fft1024_backend.o)
+ .data          0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/libfft1024_q15.a(fft1024_backend.o)
+ .bss           0x0000000000000000        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/libfft1024_q15.a(fft1024_backend.o)
+ .comment       0x0000000000000000       0x34 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/libfft1024_q15.a(fft1024_backend.o)
+
+Memory Configuration
+
+Name             Origin             Length             Attributes
+RAM              0x0000000000000000 0x0000000000010000 xrw
+*default*        0x0000000000000000 0xffffffffffffffff
+
+Linker script and memory map
+
+                0x0000000000001000                __stack_size = 0x1000
+                0x0000000000010000                __stack_top = (ORIGIN (RAM) + LENGTH (RAM))
+                0x000000000000f000                __stack_bottom = (__stack_top - __stack_size)
+
+.text           0x0000000000000000       0xd0
+ *(.text.start)
+ .text.start    0x0000000000000000       0x44 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/start.o
+                0x0000000000000000                _start
+ *(.text .text.* .gnu.linkonce.t.*)
+ .text.startup.main
+                0x0000000000000044       0x84 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+                0x0000000000000044                main
+ .text.fft1024_q15
+                0x00000000000000c8        0x8 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/libfft1024_q15.a(fft1024_backend.o)
+                0x00000000000000c8                fft1024_q15
+                0x00000000000000d0                . = ALIGN (0x4)
+
+.rela.dyn       0x00000000000000d0        0x0
+ .rela.text.start
+                0x00000000000000d0        0x0 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/start.o
+
+.rodata         0x00000000000000d0        0x0
+ *(.rodata .rodata.* .srodata .srodata.* .gnu.linkonce.r.*)
+                0x00000000000000d0                . = ALIGN (0x4)
+
+.data           0x00000000000000d0        0x0
+                0x00000000000000d0                __data_start = .
+ *(.data .data.* .gnu.linkonce.d.*)
+                0x00000000000000d0                . = ALIGN (0x4)
+                0x00000000000008d0                __global_pointer$ = (. + 0x800)
+ *(.sdata .sdata.* .sdata2 .sdata2.*)
+                0x00000000000000d0                . = ALIGN (0x4)
+                0x00000000000000d0                __data_end = .
+                0x00000000000000d0                __image_end = .
+
+.bss            0x00000000000000d0     0x100c
+                0x00000000000000d0                __bss_start = .
+ *(.sbss .sbss.* .sbss2 .sbss2.* .scommon)
+ .sbss.fft_cycles
+                0x00000000000000d0        0x4 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+                0x00000000000000d0                fft_cycles
+ .sbss.fft_example_done
+                0x00000000000000d4        0x4 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+                0x00000000000000d4                fft_example_done
+ .sbss.fft_points
+                0x00000000000000d8        0x4 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+                0x00000000000000d8                fft_points
+ *(.bss .bss.* .gnu.linkonce.b.*)
+ .bss.fft_samples
+                0x00000000000000dc     0x1000 /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+                0x00000000000000dc                fft_samples
+ *(COMMON)
+                0x00000000000010dc                . = ALIGN (0x4)
+                0x00000000000010dc                __bss_end = .
+                0x00000000000010dc                __static_end = .
+
+.stack          0x000000000000f000     0x1000
+                0x0000000000010000                . = (. + __stack_size)
+ *fill*         0x000000000000f000     0x1000 
+
+.riscv.attributes
+ *(.riscv.attributes)
+
+/DISCARD/
+ *(.comment .note.GNU-stack)
+ *(.eh_frame .eh_frame.* .eh_frame_hdr .gcc_except_table .gcc_except_table.*)
+                0x0000000000000001                ASSERT ((_start == ORIGIN (RAM)), Reset entry must be at address 0)
+                0x0000000000000001                ASSERT ((__static_end <= __stack_bottom), Code/data/BSS exceed 60 KiB; stack would overlap)
+                0x0000000000000001                ASSERT ((((__bss_start & 0x3) == 0x0) && ((__bss_end & 0x3) == 0x0)), BSS must be word-aligned)
+                0x0000000000000001                ASSERT (((__image_end & 0x3) == 0x0), Loadable image must end on a word boundary)
+                0x0000000000000001                ASSERT (((__stack_top & 0xf) == 0x0), Stack top must satisfy the ILP32 ABI alignment)
+LOAD /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/start.o
+LOAD /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/example_main.o
+LOAD /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/runtime.o
+LOAD /home/taoshuo/riscv-hetero-soc/build/fft1024/hw/libfft1024_q15.a
+LOAD /home/taoshuo/tools/picorv32-gcc-10.2.0-1.2/bin/../lib/gcc/riscv-none-embed/10.2.0/rv32i/ilp32/libgcc.a
+OUTPUT(/home/taoshuo/riscv-hetero-soc/build/fft1024/hw/firmware.elf elf32-littleriscv)
