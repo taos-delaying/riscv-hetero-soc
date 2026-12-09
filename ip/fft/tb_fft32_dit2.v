@@ -1,217 +1,75 @@
 `timescale 1ns / 1ps
 
-// Functional and post-implementation timing testbench for fft32_dit2.
-// Add to Simulation Sources only.
-// Use xelab --timescale 1ns/1ps with Vivado 2017.4.
-// A batch run must contain the final "PASS: all" line; xsim's exit code alone
-// may be zero even when the testbench reports a fatal error.
-// Four register levels: a frame sampled at edge 1 appears after edge 4.
-// Iterative DIT reference: Q1.15 forward FFT/32, radix-4 base (/4), then
-// three radix-2 stages (/2 each). Retain the whole complex product through
-// the butterfly addition/subtraction, then truncate and saturate to Q1.15.
-
+// Behavioral PCPI-to-SRAM regression. Set Simulation Top to tb_fft32_dit2.
+// Design sources: rtl/pcpi_dispatch.v, rtl/soc_sram_dp.v, ip/fft/fft_top.v,
+// fft4_dit4.v, fft8_dit2.v through fft1024_dit2.v, and butterfly_radix2_dit.v.
+// Add ip/fft to the Verilog include path for common_func.vh. No firmware needed.
+// The RAM instance is preloaded between commands and inspected at the edge
+// where the CPU would sample ready. Transactions use the real synchronous B port.
+// Run All and look for the final "PASS: all" line. Timing netlists are out of scope.
 module tb_fft32_dit2;
-    localparam integer N = 32;
-    localparam integer LATENCY = 4;
-    localparam integer PICO_FRAME = 28;       // IDs 0..27 are the regression.
-    localparam integer NUM_FRAMES = PICO_FRAME + 1;
-    localparam real CLK_PERIOD_NS = 10.0;
-    localparam real INPUT_DELAY_NS = 1.0;    // E0 to input, XDC range 0.141..2 ns
-    localparam real CHECK_DELAY_NS = CLK_PERIOD_NS - 0.001;
-    localparam real GSR_WAIT_NS = 120.0;     // past the default 100 ns glbl.GSR
+    localparam integer MAX_N = 1024;
+    localparam integer PICO_FRAME = 28;
+    localparam integer SOURCE_WORD = 256;
+    localparam integer SEPARATE_DEST_WORD = 4096;
+    localparam [31:0] GUARD = 32'hb7e2_d849;
     localparam real PI = 3.14159265358979323846;
 
-    reg clk;
-    reg rst_n;
-    reg signed [15:0] x_real [0:N-1];
-    reg signed [15:0] x_imag [0:N-1];
-    wire signed [15:0] y_real [0:N-1];
-    wire signed [15:0] y_imag [0:N-1];
+    reg clk, resetn, pcpi_valid;
+    reg [31:0] pcpi_insn, pcpi_rs1, pcpi_rs2;
+    wire pcpi_wait, pcpi_ready, pcpi_wr;
+    wire [31:0] pcpi_rd;
+    wire sram_en;
+    wire [3:0] sram_we;
+    wire [13:0] sram_addr;
+    wire [31:0] sram_wdata, sram_rdata;
 
-    reg signed [15:0] expected_real [0:NUM_FRAMES*N-1];
-    reg signed [15:0] expected_imag [0:NUM_FRAMES*N-1];
-    integer ref_real [0:N-1];
-    integer ref_imag [0:N-1];
+    reg signed [15:0] x_real [0:MAX_N-1];
+    reg signed [15:0] x_imag [0:MAX_N-1];
+    integer ref_real [0:MAX_N-1], ref_imag [0:MAX_N-1];
+    integer frame_points, frame_log2, frame_id, dest_word;
+    integer seed, completed, size_log2, pattern;
+    reg active;
 
-    integer frame_pipe [0:LATENCY-1];
-    integer drive_id;
-    integer submitted;
-    integer checked;
-    integer errors;
-    integer seed;
-    integer frame;
-    integer p;
-    integer bin;
-    integer result_id;
-    integer errors_before;
-
-    // Bin 0 is the least significant word; each word is {imag, real}.
-    wire [32*N-1:0] outputs;
-    localparam [32*N-1:0] LEAD_IN_SPECTRUM = {N{32'hff80_0100}};
-    localparam [32*N-1:0] PICO_SPECTRUM = 32'h0000_4000;
-    reg pico_watch;
-    realtime pico_e0_ns, pico_e4_ns, pico_e5_ns;
-    realtime pico_last_change_ns, pico_latency_ns;
-    genvar k_out;
-    generate
-        for (k_out = 0; k_out < N; k_out = k_out + 1) begin: pack_bin
-            assign outputs[32*k_out +: 32] = {y_imag[k_out], y_real[k_out]};
-        end
-    endgenerate
-
-    // Record every port transition (also X/Z and glitches). If the final bus
-    // is correct, its last transition is the start of the verified stable span.
-    always @(outputs) begin
-        if (pico_watch) begin
-            if ($realtime < pico_e0_ns + LATENCY*CLK_PERIOD_NS)
-                $fatal(1, "FAIL: output changed before E4 at %0.3f ns", $realtime);
-            pico_last_change_ns = $realtime;
-        end
-    end
-
-    fft32_dit2 dut (
-        .clk(clk),
-        .rst_n(rst_n),
-        .data0_in_real(x_real[0]),
-        .data0_in_imag(x_imag[0]),
-        .data1_in_real(x_real[1]),
-        .data1_in_imag(x_imag[1]),
-        .data2_in_real(x_real[2]),
-        .data2_in_imag(x_imag[2]),
-        .data3_in_real(x_real[3]),
-        .data3_in_imag(x_imag[3]),
-        .data4_in_real(x_real[4]),
-        .data4_in_imag(x_imag[4]),
-        .data5_in_real(x_real[5]),
-        .data5_in_imag(x_imag[5]),
-        .data6_in_real(x_real[6]),
-        .data6_in_imag(x_imag[6]),
-        .data7_in_real(x_real[7]),
-        .data7_in_imag(x_imag[7]),
-        .data8_in_real(x_real[8]),
-        .data8_in_imag(x_imag[8]),
-        .data9_in_real(x_real[9]),
-        .data9_in_imag(x_imag[9]),
-        .data10_in_real(x_real[10]),
-        .data10_in_imag(x_imag[10]),
-        .data11_in_real(x_real[11]),
-        .data11_in_imag(x_imag[11]),
-        .data12_in_real(x_real[12]),
-        .data12_in_imag(x_imag[12]),
-        .data13_in_real(x_real[13]),
-        .data13_in_imag(x_imag[13]),
-        .data14_in_real(x_real[14]),
-        .data14_in_imag(x_imag[14]),
-        .data15_in_real(x_real[15]),
-        .data15_in_imag(x_imag[15]),
-        .data16_in_real(x_real[16]),
-        .data16_in_imag(x_imag[16]),
-        .data17_in_real(x_real[17]),
-        .data17_in_imag(x_imag[17]),
-        .data18_in_real(x_real[18]),
-        .data18_in_imag(x_imag[18]),
-        .data19_in_real(x_real[19]),
-        .data19_in_imag(x_imag[19]),
-        .data20_in_real(x_real[20]),
-        .data20_in_imag(x_imag[20]),
-        .data21_in_real(x_real[21]),
-        .data21_in_imag(x_imag[21]),
-        .data22_in_real(x_real[22]),
-        .data22_in_imag(x_imag[22]),
-        .data23_in_real(x_real[23]),
-        .data23_in_imag(x_imag[23]),
-        .data24_in_real(x_real[24]),
-        .data24_in_imag(x_imag[24]),
-        .data25_in_real(x_real[25]),
-        .data25_in_imag(x_imag[25]),
-        .data26_in_real(x_real[26]),
-        .data26_in_imag(x_imag[26]),
-        .data27_in_real(x_real[27]),
-        .data27_in_imag(x_imag[27]),
-        .data28_in_real(x_real[28]),
-        .data28_in_imag(x_imag[28]),
-        .data29_in_real(x_real[29]),
-        .data29_in_imag(x_imag[29]),
-        .data30_in_real(x_real[30]),
-        .data30_in_imag(x_imag[30]),
-        .data31_in_real(x_real[31]),
-        .data31_in_imag(x_imag[31]),
-        .data0_out_real(y_real[0]),
-        .data0_out_imag(y_imag[0]),
-        .data1_out_real(y_real[1]),
-        .data1_out_imag(y_imag[1]),
-        .data2_out_real(y_real[2]),
-        .data2_out_imag(y_imag[2]),
-        .data3_out_real(y_real[3]),
-        .data3_out_imag(y_imag[3]),
-        .data4_out_real(y_real[4]),
-        .data4_out_imag(y_imag[4]),
-        .data5_out_real(y_real[5]),
-        .data5_out_imag(y_imag[5]),
-        .data6_out_real(y_real[6]),
-        .data6_out_imag(y_imag[6]),
-        .data7_out_real(y_real[7]),
-        .data7_out_imag(y_imag[7]),
-        .data8_out_real(y_real[8]),
-        .data8_out_imag(y_imag[8]),
-        .data9_out_real(y_real[9]),
-        .data9_out_imag(y_imag[9]),
-        .data10_out_real(y_real[10]),
-        .data10_out_imag(y_imag[10]),
-        .data11_out_real(y_real[11]),
-        .data11_out_imag(y_imag[11]),
-        .data12_out_real(y_real[12]),
-        .data12_out_imag(y_imag[12]),
-        .data13_out_real(y_real[13]),
-        .data13_out_imag(y_imag[13]),
-        .data14_out_real(y_real[14]),
-        .data14_out_imag(y_imag[14]),
-        .data15_out_real(y_real[15]),
-        .data15_out_imag(y_imag[15]),
-        .data16_out_real(y_real[16]),
-        .data16_out_imag(y_imag[16]),
-        .data17_out_real(y_real[17]),
-        .data17_out_imag(y_imag[17]),
-        .data18_out_real(y_real[18]),
-        .data18_out_imag(y_imag[18]),
-        .data19_out_real(y_real[19]),
-        .data19_out_imag(y_imag[19]),
-        .data20_out_real(y_real[20]),
-        .data20_out_imag(y_imag[20]),
-        .data21_out_real(y_real[21]),
-        .data21_out_imag(y_imag[21]),
-        .data22_out_real(y_real[22]),
-        .data22_out_imag(y_imag[22]),
-        .data23_out_real(y_real[23]),
-        .data23_out_imag(y_imag[23]),
-        .data24_out_real(y_real[24]),
-        .data24_out_imag(y_imag[24]),
-        .data25_out_real(y_real[25]),
-        .data25_out_imag(y_imag[25]),
-        .data26_out_real(y_real[26]),
-        .data26_out_imag(y_imag[26]),
-        .data27_out_real(y_real[27]),
-        .data27_out_imag(y_imag[27]),
-        .data28_out_real(y_real[28]),
-        .data28_out_imag(y_imag[28]),
-        .data29_out_real(y_real[29]),
-        .data29_out_imag(y_imag[29]),
-        .data30_out_real(y_real[30]),
-        .data30_out_imag(y_imag[30]),
-        .data31_out_real(y_real[31]),
-        .data31_out_imag(y_imag[31])
+    pcpi_dispatch #(.MAX_N(MAX_N)) dut (
+        .clk(clk), .resetn(resetn), .pcpi_valid(pcpi_valid),
+        .pcpi_insn(pcpi_insn), .pcpi_rs1(pcpi_rs1), .pcpi_rs2(pcpi_rs2),
+        .pcpi_wait(pcpi_wait), .pcpi_ready(pcpi_ready),
+        .pcpi_wr(pcpi_wr), .pcpi_rd(pcpi_rd),
+        .sram_en(sram_en), .sram_we(sram_we), .sram_addr(sram_addr),
+        .sram_wdata(sram_wdata), .sram_rdata(sram_rdata)
     );
 
-    // The XDC does NOT generate this simulation clock.
-    always #(CLK_PERIOD_NS / 2.0) clk = ~clk;
+    soc_sram_dp ram (
+        .clk(clk),
+        .a_en(1'b0), .a_we(4'b0), .a_addr(14'b0), .a_wdata(32'b0), .a_rdata(),
+        .b_en(sram_en), .b_we(sram_we), .b_addr(sram_addr),
+        .b_wdata(sram_wdata), .b_rdata(sram_rdata)
+    );
 
-    function integer reverse5;
+    always #5 clk = ~clk;
+
+    task fail;
+        input [8*96-1:0] reason;
+        begin
+            $fatal(1, "FAIL: %0s | time=%0t N=%0d frame=%0d ready=%b wait=%b en=%b we=%h addr=%h",
+                   reason, $time, frame_points, frame_id, pcpi_ready, pcpi_wait,
+                   sram_en, sram_we, sram_addr);
+        end
+    endtask
+
+    always @(posedge clk) begin
+        if (resetn && !active && (sram_en !== 1'b0 || pcpi_ready !== 1'b0))
+            fail("unexpected RAM access or ready with no accepted command");
+    end
+
+    function integer reverse_index;
         input integer value;
         integer bit_index;
         begin
-            reverse5 = 0;
-            for (bit_index = 0; bit_index < 5; bit_index = bit_index + 1)
-                reverse5 = (reverse5 << 1) | ((value >> bit_index) & 1);
+            reverse_index = 0;
+            for (bit_index = 0; bit_index < frame_log2; bit_index = bit_index + 1)
+                reverse_index = (reverse_index << 1) | ((value >> bit_index) & 1);
         end
     endfunction
 
@@ -251,7 +109,6 @@ module tb_fft32_dit2;
     endfunction
 
     task calculate_reference;
-        input integer id;
         integer n;
         integer span;
         integer half_span;
@@ -266,14 +123,14 @@ module tb_fft32_dit2;
         reg signed [63:0] product_i;
         real angle;
         begin
-            for (n = 0; n < N; n = n + 1) begin
-                ref_real[reverse5(n)] = $signed(x_real[n]);
-                ref_imag[reverse5(n)] = $signed(x_imag[n]);
+            for (n = 0; n < frame_points; n = n + 1) begin
+                ref_real[reverse_index(n)] = $signed(x_real[n]);
+                ref_imag[reverse_index(n)] = $signed(x_imag[n]);
             end
 
-            for (span = 2; span <= N; span = span * 2) begin
+            for (span = 2; span <= frame_points; span = span * 2) begin
                 half_span = span / 2;
-                for (base = 0; base < N; base = base + span) begin
+                for (base = 0; base < frame_points; base = base + span) begin
                     for (j = 0; j < half_span; j = j + 1) begin
                         even_index = base + j;
                         odd_index = even_index + half_span;
@@ -330,17 +187,13 @@ module tb_fft32_dit2;
                 end
             end
 
-            for (n = 0; n < N; n = n + 1) begin
-                expected_real[id*N+n] = ref_real[n];
-                expected_imag[id*N+n] = ref_imag[n];
-            end
         end
     endtask
 
     task clear_inputs;
         integer n;
         begin
-            for (n = 0; n < N; n = n + 1) begin
+            for (n = 0; n < frame_points; n = n + 1) begin
                 x_real[n] = 16'sd0;
                 x_imag[n] = 16'sd0;
             end
@@ -348,7 +201,7 @@ module tb_fft32_dit2;
     endtask
 
     // Frames 0..9 are directed, 10..17 small random and 18..25 full-range
-    // random. Frames 26/27 force opposite saturation directions in bin 4.
+    // random. At 32 points, frames 26/27 force opposite saturation in bin 4.
     task prepare_frame;
         input integer id;
         integer n;
@@ -362,13 +215,13 @@ module tb_fft32_dit2;
                     x_imag[0] = -16'sd4096;
                 end
                 2: begin
-                    for (n = 0; n < N; n = n + 1) begin
+                    for (n = 0; n < frame_points; n = n + 1) begin
                         x_real[n] = 16'sd128;
                         x_imag[n] = -16'sd64;
                     end
                 end
                 3: begin
-                    for (n = 0; n < N; n = n + 1)
+                    for (n = 0; n < frame_points; n = n + 1)
                         x_real[n] = (n % 2 == 0) ? 16'sd256 : -16'sd256;
                 end
                 4: begin
@@ -376,19 +229,19 @@ module tb_fft32_dit2;
                     x_imag[1] = 16'sd8192;
                 end
                 5: begin
-                    x_real[7] = 16'sd12288;
-                    x_imag[7] = -16'sd6144;
+                    x_real[7 % frame_points] = 16'sd12288;
+                    x_imag[7 % frame_points] = -16'sd6144;
                 end
                 6: begin
-                    for (n = 0; n < N; n = n + 1)
+                    for (n = 0; n < frame_points; n = n + 1)
                         x_real[n] = 16'sd2048;
                 end
                 7: begin
-                    for (n = 0; n < N; n = n + 1)
+                    for (n = 0; n < frame_points; n = n + 1)
                         x_real[n] = -16'sd2048;
                 end
                 8: begin
-                    for (n = 0; n < N; n = n + 1) begin
+                    for (n = 0; n < frame_points; n = n + 1) begin
                         x_real[n] = (n % 2 == 0) ? 16'sh7fff : 16'sh8000;
                         x_imag[n] = (n % 4 < 2) ? 16'sh8000 : 16'sh7fff;
                     end
@@ -399,7 +252,7 @@ module tb_fft32_dit2;
                 end
                 PICO_FRAME: begin
                     // Match the PicoRV32 firmware: 32 copies of 0.5 + j0.
-                    for (n = 0; n < N; n = n + 1)
+                    for (n = 0; n < frame_points; n = n + 1)
                         x_real[n] = 16'sd16384;
                 end
                 26, 27: begin
@@ -408,7 +261,7 @@ module tb_fft32_dit2;
                     // W=(23170-j23170)/32768 rotates the odd child's bin.
                     // Before limiting, the scaled real code is +39552/-39553.
                     amplitude = (id == 26) ? 32767 : -32767;
-                    for (n = 0; n < N; n = n + 1) begin
+                    for (n = 0; n < frame_points; n = n + 1) begin
                         case ((n / 2) % 4)
                             0: begin x_real[n] =  amplitude; x_imag[n] =  amplitude; end
                             1: begin x_real[n] = -amplitude; x_imag[n] =  amplitude; end
@@ -418,7 +271,7 @@ module tb_fft32_dit2;
                     end
                 end
                 default: begin
-                    for (n = 0; n < N; n = n + 1) begin
+                    for (n = 0; n < frame_points; n = n + 1) begin
                         if (id < 18) begin
                             x_real[n] = $random(seed) % 1024;
                             x_imag[n] = $random(seed) % 1024;
@@ -432,162 +285,226 @@ module tb_fft32_dit2;
         end
     endtask
 
-    // Closed-form outputs provide independent checks of normalization and
-    // clipping, in addition to the bit-exact reference used for every bin.
-    task check_analytic_bin;
-        input integer k;
-        input signed [15:0] want_real, want_imag;
+    function [31:0] input_word;
+        input integer sample;
         begin
-            if ((y_real[k] !== want_real) || (y_imag[k] !== want_imag)) begin
-                if (errors < 16)
-                    $display("FAIL analytic frame=%0d bin=%0d got=(%0d,%0d) expected=(%0d,%0d)",
-                        result_id, k, $signed(y_real[k]), $signed(y_imag[k]), want_real, want_imag);
-                errors = errors + 1;
+            input_word = {x_imag[sample], x_real[sample]};
+        end
+    endfunction
+
+    function [31:0] expected_word;
+        input integer bin;
+        begin
+            expected_word = {ref_imag[bin][15:0], ref_real[bin][15:0]};
+        end
+    endfunction
+
+    function [31:0] fft_instruction;
+        input [3:0] exponent;
+        begin
+            // R-type custom-1, funct7={010, exponent}, funct3=000, rd=x0.
+            fft_instruction = {3'b010, exponent, 5'd2, 5'd1, 3'b000, 5'd0, 7'h2b};
+        end
+    endfunction
+
+    // The CPU may read the completed buffer as soon as it accepts ready.
+    task check_completed_frame;
+        integer k;
+        reg [31:0] observed, analytic;
+        reg signed [15:0] impulse_re, impulse_im;
+        begin
+            impulse_re = 8192 / frame_points;
+            impulse_im = -4096 / frame_points;
+            for (k = 0; k < frame_points; k = k + 1) begin
+                observed = ram.mem[dest_word+k];
+                if (observed !== expected_word(k)) begin
+                    $display("bin=%0d RAM=%h expected=%h", k, observed, expected_word(k));
+                    fail("FFT result in RAM at ready");
+                end
+                if (dest_word != SOURCE_WORD && ram.mem[SOURCE_WORD+k] !== input_word(k))
+                    fail("non-overlapping source changed");
+
+                // Closed-form checks independent of the bit-exact model.
+                case (frame_id)
+                    1: if (observed !== {impulse_im, impulse_re})
+                           fail("complex impulse normalization");
+                    2, PICO_FRAME: begin
+                        analytic = (k == 0) ? input_word(0) : 32'd0;
+                        if (observed !== analytic)
+                            fail("constant input DC spectrum");
+                    end
+                    26: if (frame_points == 32 && k == 4 && observed !== 32'h3fff_7fff)
+                            fail("positive saturation");
+                    27: if (frame_points == 32 && k == 4 && observed !== 32'hc000_8000)
+                            fail("negative saturation");
+                endcase
             end
+            if (ram.mem[SOURCE_WORD-1] !== GUARD || ram.mem[SOURCE_WORD+frame_points] !== GUARD ||
+                ram.mem[dest_word-1] !== GUARD || ram.mem[dest_word+frame_points] !== GUARD)
+                fail("buffer guard word changed");
         end
     endtask
 
-    // Shift tags at the same edges that capture DUT inputs.
-    // Check 1 ps before the next rising edge. This is a correctness check;
-    // the independent output transition timestamp is used for latency.
-    always @(posedge clk) begin
-        if (!rst_n) begin
-            for (p = 0; p < LATENCY; p = p + 1)
-                frame_pipe[p] = -1;
-        end else begin
-            for (p = LATENCY-1; p > 0; p = p - 1)
-                frame_pipe[p] = frame_pipe[p-1];
-            frame_pipe[0] = drive_id;
-        end
-
-        #(CHECK_DELAY_NS);
-        if (!rst_n && $realtime >= GSR_WAIT_NS) begin
-            for (bin = 0; bin < N; bin = bin + 1) begin
-                if ((y_real[bin] !== 16'sd0) ||
-                    (y_imag[bin] !== 16'sd0)) begin
-                    if (errors < 16)
-                        $display("FAIL reset: bin=%0d at %0t", bin, $time);
-                    errors = errors + 1;
-                end
-            end
-        end else if (frame_pipe[LATENCY-1] >= 0) begin
-            result_id = frame_pipe[LATENCY-1];
-            errors_before = errors;
-            for (bin = 0; bin < N; bin = bin + 1) begin
-                if ((y_real[bin] !== expected_real[result_id*N+bin]) ||
-                    (y_imag[bin] !== expected_imag[result_id*N+bin])) begin
-                    if (errors < 16)
-                        $display("FAIL frame=%0d bin=%0d got=(%0d,%0d) expected=(%0d,%0d)",
-                            result_id, bin, $signed(y_real[bin]), $signed(y_imag[bin]),
-                            $signed(expected_real[result_id*N+bin]),
-                            $signed(expected_imag[result_id*N+bin]));
-                    errors = errors + 1;
-                end
-            end
-            case (result_id)
-                1: for (bin = 0; bin < N; bin = bin + 1)
-                       check_analytic_bin(bin, 16'sd256, -16'sd128);
-                2: begin
-                    check_analytic_bin(0, 16'sd128, -16'sd64);
-                    for (bin = 1; bin < N; bin = bin + 1)
-                        check_analytic_bin(bin, 16'sd0, 16'sd0);
-                end
-                26: check_analytic_bin(4, 16'sh7fff, 16'sd16383);
-                27: check_analytic_bin(4, 16'sh8000, -16'sd16384);
-            endcase
-            checked = checked + 1;
-            if (errors == errors_before)
-                $display("PASS frame=%0d at %0t", result_id, $time);
-        end
-    end
-
-    task measure_pico_frame;
+    task run_frame;
+        input integer exponent, id;
+        input in_place;
+        integer k, cycles, reads, writes, previous_read;
+        reg finished;
         begin
-            // Hold the impulse from frame 1 until the pipeline is full. All
-            // 32 bins are (256,-128); every component differs from the target.
-            @(posedge clk);
-            #(INPUT_DELAY_NS);
-            drive_id = -1;
-            prepare_frame(1);
-            repeat (LATENCY + 1) @(posedge clk);
-            if (outputs !== LEAD_IN_SPECTRUM)
-                $fatal(1, "FAIL: incorrect lead-in spectrum at E0");
+            // Drive only on falling edges. A single low-valid sampling edge
+            // separates successive commands, including changes in FFT length.
+            @(negedge clk);
+            frame_log2 = exponent;
+            frame_points = 1 << exponent;
+            frame_id = id;
+            dest_word = in_place ? SOURCE_WORD : SEPARATE_DEST_WORD;
+            prepare_frame(id);
+            calculate_reference;
+            for (k = 0; k < frame_points; k = k + 1) begin
+                ram.mem[SOURCE_WORD+k] = input_word(k);
+                if (!in_place)
+                    ram.mem[dest_word+k] = 32'hdead_beef;
+            end
+            ram.mem[SOURCE_WORD-1] = GUARD;
+            ram.mem[SOURCE_WORD+frame_points] = GUARD;
+            ram.mem[dest_word-1] = GUARD;
+            ram.mem[dest_word+frame_points] = GUARD;
 
-            // This rising edge is the upstream launch edge E0. Drive the DUT
-            // after the modeled input delay; it first samples this frame at E1.
-            pico_e0_ns = $realtime;
-            pico_last_change_ns = -1.0;
-            pico_watch = 1'b1;
-            #(INPUT_DELAY_NS);
-            prepare_frame(PICO_FRAME);
-            calculate_reference(PICO_FRAME);
-            drive_id = PICO_FRAME;
-            submitted = submitted + 1;
+            pcpi_insn = fft_instruction(exponent);
+            pcpi_rs1 = SOURCE_WORD * 4;
+            pcpi_rs2 = dest_word * 4;
+            pcpi_valid = 1;
+            active = 1;
+            reads = 0;
+            writes = 0;
+            cycles = 0;
+            previous_read = -1;
+            finished = 0;
 
-            @(posedge clk);                       // E1
-            #(INPUT_DELAY_NS);
-            drive_id = -1;                        // hold target data on the ports
-            repeat (LATENCY - 1) @(posedge clk);  // E4
-            pico_e4_ns = $realtime;
-            @(posedge clk);                       // E5: next consumer sampling edge
-            pico_e5_ns = $realtime;
-            @(posedge clk);                       // E6: one extra stability interval
-            @(negedge clk);                       // past E6 netlist updates
-            pico_watch = 1'b0;
-            if (outputs !== PICO_SPECTRUM ||
-                pico_last_change_ns < pico_e4_ns || pico_last_change_ns >= pico_e5_ns)
-                $fatal(1, "FAIL: target must settle in [E4,E5) and stay correct through E6; E4=%0.3f E5=%0.3f last_change=%0.3f ns",
-                       pico_e4_ns, pico_e5_ns, pico_last_change_ns);
-            pico_latency_ns = pico_last_change_ns - pico_e0_ns;
+            while (!finished) begin
+                @(posedge clk);
+                // Sample pins before nonblocking assignments, just like the RAM/CPU.
+                cycles = cycles + 1;
+                if (cycles > 4*frame_points + 64)
+                    fail("timeout waiting for ready");
+                if ((pcpi_ready !== 1'b0 && pcpi_ready !== 1'b1) ||
+                    (pcpi_wait !== 1'b0 && pcpi_wait !== 1'b1))
+                    fail("unknown PCPI handshake");
+                if (pcpi_wr !== 1'b0)
+                    fail("unexpected write to a CPU register");
+                if (previous_read >= 0 && sram_rdata !== input_word(previous_read)) begin
+                    $display("sample=%0d SRAM=%h expected=%h", previous_read,
+                             sram_rdata, input_word(previous_read));
+                    fail("synchronous read data mismatch");
+                end
+                previous_read = -1;
+
+                if (pcpi_ready) begin
+                    if (reads != frame_points || writes != frame_points) begin
+                        $display("accepted reads=%0d writes=%0d expected=%0d", reads, writes, frame_points);
+                        fail("ready before all expected transfers");
+                    end
+                    if (sram_en !== 1'b0)
+                        fail("unexpected SRAM access at ready");
+                    check_completed_frame;
+                    finished = 1;
+                end else begin
+                    if ((reads != 0 || cycles >= 16 || sram_en === 1'b1) && pcpi_wait !== 1'b1)
+                        fail("PCPI wait missing during the command");
+                    case (sram_en)
+                        1'b0: begin end
+                        1'b1: begin
+                            case (sram_we)
+                                4'b0000: begin
+                                    if (writes != 0 || reads >= frame_points ||
+                                        sram_addr !== SOURCE_WORD + reads)
+                                        fail("unexpected read count, order or address");
+                                    previous_read = reads;
+                                    reads = reads + 1;
+                                end
+                                4'b1111: begin
+                                    if (reads != frame_points || writes >= frame_points ||
+                                        sram_addr !== dest_word + writes)
+                                        fail("unexpected write count, order or address");
+                                    if (sram_wdata !== expected_word(writes)) begin
+                                        $display("bin=%0d bus=%h expected=%h", writes,
+                                                 sram_wdata, expected_word(writes));
+                                        fail("incorrect data on SRAM write");
+                                    end
+                                    writes = writes + 1;
+                                end
+                                default: fail("partial or unknown SRAM byte enables");
+                            endcase
+                        end
+                        default: fail("unknown SRAM enable");
+                    endcase
+                end
+            end
+
+            @(negedge clk);
+            pcpi_valid = 0;
+            active = 0;
+            completed = completed + 1;
+            $display("PASS frame=%0d N=%0d in_place=%0d reads=%0d writes=%0d cycles=%0d",
+                     frame_id, frame_points, in_place, reads, writes, cycles);
+        end
+    endtask
+
+    task try_unsupported;
+        input [31:0] instruction;
+        integer k;
+        begin
+            @(negedge clk);
+            pcpi_insn = instruction;
+            pcpi_valid = 1;
+            for (k = 0; k < 18; k = k + 1) begin
+                @(posedge clk);
+                if (pcpi_wait !== 1'b0 || pcpi_ready !== 1'b0 || pcpi_wr !== 1'b0)
+                    fail("unsupported instruction was claimed");
+            end
+            @(negedge clk);
+            pcpi_valid = 0;
         end
     endtask
 
     initial begin
-        clk = 1'b0;
-        rst_n = 1'b0;
-        drive_id = -1;
-        submitted = 0;
-        checked = 0;
-        errors = 0;
+        clk = 0;
+        resetn = 0;
+        pcpi_valid = 0;
+        pcpi_insn = 0;
+        pcpi_rs1 = 0;
+        pcpi_rs2 = 0;
+        active = 0;
+        completed = 0;
+        frame_id = -1;
+        frame_points = 0;
         seed = 32'h13579bdf;
-        pico_watch = 1'b0;
-        clear_inputs;
+        repeat (5) @(negedge clk);
+        resetn = 1;
 
-        // Keep the DUT reset during FPGA global reset and clock it afterwards.
-        #(GSR_WAIT_NS);
-        repeat (3) @(posedge clk);
-        #(INPUT_DELAY_NS);
-        rst_n = 1'b1;
+        try_unsupported(fft_instruction(1));
+        try_unsupported(fft_instruction(11));
+        try_unsupported(fft_instruction(5) | 32'h0000_1000);
 
-        // Launch complete frames on consecutive edges with modeled source delay.
-        for (frame = 0; frame < PICO_FRAME; frame = frame + 1) begin
-            @(posedge clk);
-            #(INPUT_DELAY_NS);
-            prepare_frame(frame);
-            calculate_reference(frame);
-            drive_id = frame;
-            submitted = submitted + 1;
+        // Run the original vectors first to preserve the seeded random stream.
+        for (pattern = 0; pattern <= PICO_FRAME; pattern = pattern + 1)
+            run_frame(5, pattern, (pattern % 2) == 0);
+
+        for (size_log2 = 2; size_log2 <= 10; size_log2 = size_log2 + 1) begin
+            if (size_log2 != 5) begin
+                run_frame(size_log2, 1, 1'b1);   // closed-form complex impulse
+                run_frame(size_log2, 4, 1'b0);   // shifted impulse, distinct source/destination
+                run_frame(size_log2, 18, 1'b1);  // nonsymmetric full-range complex data
+            end
         end
-
-        measure_pico_frame;
-
-        if (checked != submitted) begin
-            $display("FAIL frame count: submitted=%0d checked=%0d", submitted, checked);
-            errors = errors + 1;
-        end
-
-        if (errors == 0) begin
-            $display("FFT32_PICO_LATENCY E0_ns=%0.3f E4_ns=%0.3f stable_ns=%0.3f elapsed_ns=%0.3f",
-                     pico_e0_ns, pico_e4_ns, pico_last_change_ns, pico_latency_ns);
-            $display("PASS: all %0d frames matched FFT/32; reset, four-stage latency and saturation checked.", checked);
-            $finish;
-        end else begin
-            $fatal(1, "FAIL: %0d errors; checked %0d of %0d frames.", errors, checked, submitted);
-        end
-    end
-
-    initial begin
-        #5000;
-        $fatal(1, "FAIL: simulation timeout");
+        run_frame(2, 4, 1'b0);                  // 1024 -> 4 -> 32 without reset
+        run_frame(5, PICO_FRAME, 1'b1);
+        repeat (8) @(posedge clk);
+        if (pcpi_wait !== 1'b0 || pcpi_ready !== 1'b0 || sram_en !== 1'b0)
+            fail("handshake or memory interface remained active after completion");
+        if (completed != 55)
+            fail("unexpected completed frame count");
+        $display("PASS: all %0d frames matched FFT/N at PCPI completion (N=4..1024).", completed);
+        $finish;
     end
 endmodule

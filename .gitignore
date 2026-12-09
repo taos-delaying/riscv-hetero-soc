@@ -1,10 +1,7 @@
-/build/*
-!/build/**/**/*.hex
-!/build/**/**/*.map
-!/build/**/**/*.elf
-/.vscode/
+/build/
 /.Xil/
 /xsim.dir/
+.vscode/
 *.jou
 *.log
 *.pb

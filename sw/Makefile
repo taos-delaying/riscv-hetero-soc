@@ -1,9 +1,11 @@
-# Run from the project root with: make -C sw FFT_IMPL=sw (or FFT_IMPL=hw).
+# Run from the project root with: make -C sw FFT_POINTS=1024 FFT_IMPL=sw.
+# FFT_POINTS defaults to 32; FFT_IMPL can be sw or hw.
 # Build a complete RAM-resident firmware image for the current soc_top.
 .DEFAULT_GOAL := all
 .DELETE_ON_ERROR:
 
 FFT_IMPL ?= sw
+FFT_POINTS ?= 32
 TOOLCHAIN_PREFIX ?= riscv64-unknown-elf-
 RISCV_CC = $(TOOLCHAIN_PREFIX)gcc
 RISCV_AR = $(TOOLCHAIN_PREFIX)ar
@@ -22,9 +24,17 @@ $(error FFT_IMPL must be sw or hw)
 endif
 endif
 
-# Separate directories prevent a backend switch from reusing the other backend.
-BUILD_DIR := $(PROJECT_ROOT)/build/fft32/$(FFT_IMPL)
-LIBRARY := $(BUILD_DIR)/libfft32_q15.a
+ifneq ($(FFT_POINTS),32)
+ifneq ($(FFT_POINTS),1024)
+$(error FFT_POINTS must be 32 or 1024)
+endif
+endif
+
+# Isolate every point-count/backend combination, including objects and images.
+BUILD_DIR := $(PROJECT_ROOT)/build/fft$(FFT_POINTS)/$(FFT_IMPL)
+LIBRARY := $(BUILD_DIR)/libfft$(FFT_POINTS)_q15.a
+BACKEND_HEADER := $(SW_DIR)/fft$(FFT_POINTS)_q15.h
+BACKEND_OBJECT := $(BUILD_DIR)/fft$(FFT_POINTS)_backend.o
 EXAMPLE_OBJECT := $(BUILD_DIR)/example_main.o
 STARTUP_OBJECT := $(BUILD_DIR)/start.o
 RUNTIME_OBJECT := $(BUILD_DIR)/runtime.o
@@ -43,7 +53,7 @@ PUBLIC_INCLUDES := -I$(SW_DIR)
 NMSIS_INCLUDES := -isystem $(NMSIS_DIR)/DSP/Include -isystem $(NMSIS_DIR)/Core/Include
 
 ifeq ($(FFT_IMPL),sw)
-BACKEND_SOURCE := $(SW_DIR)/fft32_sw.c
+BACKEND_SOURCE := $(SW_DIR)/fft$(FFT_POINTS)_sw.c
 BACKEND_INCLUDES := $(PUBLIC_INCLUDES) $(NMSIS_INCLUDES)
 # Reuse the existing, licensed scalar NMSIS source subset without copying it.
 NMSIS_SOURCES := \
@@ -55,12 +65,12 @@ NMSIS_SOURCES := \
 	CommonTables/riscv_common_tables.c
 NMSIS_OBJECTS := $(addprefix $(BUILD_DIR)/nmsis/,$(NMSIS_SOURCES:.c=.o))
 else
-BACKEND_SOURCE := $(SW_DIR)/fft32_hw.c
+BACKEND_SOURCE := $(SW_DIR)/fft$(FFT_POINTS)_hw.c
 BACKEND_INCLUDES := $(PUBLIC_INCLUDES)
 NMSIS_OBJECTS :=
 endif
 
-LIBRARY_OBJECTS := $(BUILD_DIR)/fft32_backend.o $(NMSIS_OBJECTS)
+LIBRARY_OBJECTS := $(BACKEND_OBJECT) $(NMSIS_OBJECTS)
 FIRMWARE_OBJECTS := $(STARTUP_OBJECT) $(EXAMPLE_OBJECT) $(RUNTIME_OBJECT)
 DEPENDENCIES := $(LIBRARY_OBJECTS:.o=.d) $(FIRMWARE_OBJECTS:.o=.d)
 
@@ -70,7 +80,7 @@ library: $(LIBRARY)
 elf: $(ELF)
 hex: $(HEX)
 
-$(BUILD_DIR)/fft32_backend.o: $(BACKEND_SOURCE) $(SW_DIR)/fft32_q15.h Makefile
+$(BACKEND_OBJECT): $(BACKEND_SOURCE) $(BACKEND_HEADER) Makefile
 	mkdir -p $(dir $@)
 	$(RISCV_CC) $(CPPFLAGS) $(BACKEND_INCLUDES) $(CFLAGS) $(FFT_CFLAGS) $(BAREMETAL_CFLAGS) $(ARCH_FLAGS) -MD -MP -c $< -o $@
 
@@ -78,9 +88,9 @@ $(BUILD_DIR)/nmsis/%.o: $(NMSIS_DIR)/DSP/Source/%.c Makefile
 	mkdir -p $(dir $@)
 	$(RISCV_CC) $(CPPFLAGS) $(NMSIS_INCLUDES) $(CFLAGS) $(FFT_CFLAGS) $(BAREMETAL_CFLAGS) $(ARCH_FLAGS) -MD -MP -c $< -o $@
 
-$(EXAMPLE_OBJECT): $(SW_DIR)/example_main.c $(SW_DIR)/fft32_q15.h Makefile
+$(EXAMPLE_OBJECT): $(SW_DIR)/example_main.c $(BACKEND_HEADER) Makefile
 	mkdir -p $(dir $@)
-	$(RISCV_CC) $(CPPFLAGS) $(PUBLIC_INCLUDES) $(CFLAGS) $(FFT_CFLAGS) $(BAREMETAL_CFLAGS) $(ARCH_FLAGS) -MD -MP -c $< -o $@
+	$(RISCV_CC) $(CPPFLAGS) -DFFT_POINTS=$(FFT_POINTS) $(PUBLIC_INCLUDES) $(CFLAGS) $(FFT_CFLAGS) $(BAREMETAL_CFLAGS) $(ARCH_FLAGS) -MD -MP -c $< -o $@
 
 $(STARTUP_OBJECT): $(SW_DIR)/start.S Makefile
 	mkdir -p $(dir $@)
