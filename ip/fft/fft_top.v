@@ -1,5 +1,5 @@
 module fft_top #(
-    // Supported design-time maximum: a power of two from 4 through 1024.
+    // 现在硬件实现只写到1024
     parameter integer MAX_N = 1024,
     parameter integer MAX_N_bit = $clog2(MAX_N)
 )(
@@ -17,16 +17,15 @@ module fft_top #(
     input  wire [32*MAX_N-1:0]           data_in,
 
     output wire [32*MAX_N-1:0]           data_out,
-    output reg busy,
     output reg result_valid
 );
-
+    reg [MAX_N_bit:0] N_reg;
     reg [$clog2(MAX_N_bit + 1)-1:0] log2_N;
     integer i;
     always @(*) begin//独热码转二进制编码器
         log2_N = 0;
         for (i = 0; i <= MAX_N_bit; i = i + 1) begin
-            if (N[i])
+            if (N_reg[i])
                 log2_N = log2_N | i;
         end
     end
@@ -36,7 +35,7 @@ module fft_top #(
     // 2. data_in与N 从接收 start 前到本帧结果全部读取完毕必须保持稳定。
     // 3. 上一帧结果读取结束后，外部才可更新输入并发起下一次 start。
     wire [MAX_N_bit-2:0] N_quarter;
-    assign N_quarter = N[MAX_N_bit:2];
+    assign N_quarter = N_reg[MAX_N_bit:2];
 
     localparam FFT4_COUNTS = MAX_N / 4;
     localparam FFT8_COUNTS = MAX_N / 8;
@@ -76,6 +75,7 @@ module fft_top #(
     wire [32767:0] fft1024_dataout [0:FFT1024_SLOTS-1];
 
     reg [MAX_N_bit-1:0] cycle;
+    reg busy;
     always @(posedge clk) begin
         if(!rst_n) begin
             cycle <= 0;
@@ -102,8 +102,10 @@ module fft_top #(
     always @(posedge clk) begin
         if(!rst_n) begin
             data_in_reg <= 0;
+            N_reg <= 0;
         end else if (start & !busy) begin
             data_in_reg <= data_in;
+            N_reg <= N;
         end
     end
 
@@ -112,7 +114,7 @@ module fft_top #(
     reg [32*MAX_N-1:0]selected_frame;
     always @(*) begin
         selected_frame = 0;
-        case (N)
+        case (N_reg)
             1024: selected_frame = fft1024_dataout[0];
             512: selected_frame = fft512_dataout[0];
             256: selected_frame = fft256_dataout[0];
@@ -127,19 +129,16 @@ module fft_top #(
 
     assign data_out = selected_frame;
 
-
-
-
     genvar count4;
     generate
         for (count4 = 0; count4 < FFT4_COUNTS; count4 = count4 + 1) begin : gen_fft4
             integer j;
             reg [MAX_N_bit-1:0] base;
-
+            localparam [MAX_N_bit-1:0] GROUP_INDEX = count4;
             always @(*) begin
                 base = 0;
                 for(j = 0; j < MAX_N_bit-2; j = j + 1) begin
-                    if (count4[j]) 
+                    if (GROUP_INDEX[j]) 
                         base = base | (N_quarter >> (j+1));
                 end
 
