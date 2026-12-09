@@ -1,10 +1,27 @@
+#ifndef FFT_POINTS
+#define FFT_POINTS 32
+#endif
+
+#if FFT_POINTS == 32
 #include "fft32_q15.h"
+#define FFT_SCALAR_COUNT FFT32_Q15_SCALAR_COUNT
+#define FFT_ALIGNMENT FFT32_Q15_ALIGNMENT
+#define fft_q15 fft32_q15
+#elif FFT_POINTS == 1024
+#include "fft1024_q15.h"
+#define FFT_SCALAR_COUNT FFT1024_Q15_SCALAR_COUNT
+#define FFT_ALIGNMENT FFT1024_Q15_ALIGNMENT
+#define fft_q15 fft1024_q15
+#else
+#error "FFT_POINTS must be 32 or 1024."
+#endif
 
 /* 两种实现共用这个应用；符号保留为全局，便于以后观察 RAM 中的结果。 */
-int16_t fft_samples[FFT32_Q15_SCALAR_COUNT]
-    __attribute__((aligned(FFT32_Q15_ALIGNMENT)));
+int16_t fft_samples[FFT_SCALAR_COUNT]
+    __attribute__((aligned(FFT_ALIGNMENT)));
 volatile unsigned int fft_example_done;
 volatile uint32_t fft_cycles;
+volatile uint32_t fft_points;
 
 static inline __attribute__((always_inline)) uint32_t read_cycle32(void)
 {
@@ -33,14 +50,15 @@ int main(void)
 
     fft_example_done = 0;
     fft_cycles = 0;
-    for (n = 0; n < FFT32_Q15_POINTS; ++n) {
+    fft_points = FFT_POINTS;
+    for (n = 0; n < FFT_POINTS; ++n) {
         fft_samples[2 * n] = 16384;     /* Q1.15 的 0.5 */
         fft_samples[2 * n + 1] = 0;
     }
 
     /* 输入准备在计时区间之外；两版在相同的统一接口前后读取计数器。 */
     start_cycle = read_cycle32();
-    fft32_q15(fft_samples);
+    fft_q15(fft_samples);
     end_cycle = read_cycle32();
 
     /*
