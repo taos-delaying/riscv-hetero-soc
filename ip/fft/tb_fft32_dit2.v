@@ -7,11 +7,15 @@
 // The RAM instance is preloaded between commands and inspected at the edge
 // where the CPU would sample ready. Transactions use the real synchronous B port.
 // Run All and look for the final "PASS: all" line. Timing netlists are out of scope.
-module tb_fft32_dit2;
+module tb_fft32_dit2 #(
+    parameter integer BANKS = 4
+) ();
     localparam integer MAX_N = 1024;
     localparam integer PICO_FRAME = 28;
-    localparam integer SOURCE_WORD = 256;
+    localparam integer SOURCE_BASE_WORD = 256;
     localparam integer SEPARATE_DEST_WORD = 4096;
+    localparam integer GUARD_WORDS = (BANKS > 4) ? BANKS : 4;
+    localparam [BANKS-1:0] NO_LANES = {BANKS{1'b0}};
     localparam [31:0] GUARD = 32'hb7e2_d849;
     localparam real PI = 3.14159265358979323846;
 
@@ -19,19 +23,19 @@ module tb_fft32_dit2;
     reg [31:0] pcpi_insn, pcpi_rs1, pcpi_rs2;
     wire pcpi_wait, pcpi_ready, pcpi_wr;
     wire [31:0] pcpi_rd;
-    wire sram_en;
+    wire [BANKS-1:0] sram_en;
     wire [3:0] sram_we;
     wire [13:0] sram_addr;
-    wire [31:0] sram_wdata, sram_rdata;
+    wire [32*BANKS-1:0] sram_wdata, sram_rdata;
 
     reg signed [15:0] x_real [0:MAX_N-1];
     reg signed [15:0] x_imag [0:MAX_N-1];
     integer ref_real [0:MAX_N-1], ref_imag [0:MAX_N-1];
-    integer frame_points, frame_log2, frame_id, dest_word;
+    integer frame_points, frame_log2, frame_id, source_word, dest_word;
     integer seed, completed, size_log2, pattern;
     reg active;
 
-    pcpi_dispatch #(.MAX_N(MAX_N)) dut (
+    pcpi_dispatch #(.MAX_N(MAX_N), .BANKS(BANKS)) dut (
         .clk(clk), .resetn(resetn), .pcpi_valid(pcpi_valid),
         .pcpi_insn(pcpi_insn), .pcpi_rs1(pcpi_rs1), .pcpi_rs2(pcpi_rs2),
         .pcpi_wait(pcpi_wait), .pcpi_ready(pcpi_ready),
@@ -40,7 +44,7 @@ module tb_fft32_dit2;
         .sram_wdata(sram_wdata), .sram_rdata(sram_rdata)
     );
 
-    soc_sram_dp ram (
+    soc_sram_dp #(.BANKS(BANKS)) ram (
         .clk(clk),
         .a_en(1'b0), .a_we(4'b0), .a_addr(14'b0), .a_wdata(32'b0), .a_rdata(),
         .b_en(sram_en), .b_we(sram_we), .b_addr(sram_addr),
@@ -59,9 +63,19 @@ module tb_fft32_dit2;
     endtask
 
     always @(posedge clk) begin
-        if (resetn && !active && (sram_en !== 1'b0 || pcpi_ready !== 1'b0))
+        if (resetn && !active && (sram_en !== NO_LANES || pcpi_ready !== 1'b0))
             fail("unexpected RAM access or ready with no accepted command");
     end
+
+    // The B port returns samples in address order, regardless of bank rotation.
+    function [BANKS-1:0] expected_lanes;
+        input integer first_sample;
+        integer lane;
+        begin
+            for (lane = 0; lane < BANKS; lane = lane + 1)
+                expected_lanes[lane] = (first_sample + lane < frame_points);
+        end
+    endfunction
 
     function integer reverse_index;
         input integer value;
@@ -307,6 +321,33 @@ module tb_fft32_dit2;
         end
     endfunction
 
+    // Detect a stray write on either side of a frame, including masked lanes
+    // in a short transfer. Distinct addresses get distinct guard values.
+    task buffer_guards;
+        input integer first_word;
+        input initialize;
+        integer k, before_word, after_word;
+        begin
+            for (k = 0; k < GUARD_WORDS; k = k + 1) begin
+                before_word = first_word - 1 - k;
+                after_word = first_word + frame_points + k;
+                if (initialize) begin
+                    ram.sim_write_word(before_word, GUARD ^ before_word);
+                    ram.sim_write_word(after_word, GUARD ^ after_word);
+                end else begin
+                    if (ram.sim_read_word(before_word) !== (GUARD ^ before_word)) begin
+                        $display("guard before buffer changed at word %0d", before_word);
+                        fail("leading guard word changed");
+                    end
+                    if (ram.sim_read_word(after_word) !== (GUARD ^ after_word)) begin
+                        $display("guard after buffer changed at word %0d", after_word);
+                        fail("trailing guard word changed");
+                    end
+                end
+            end
+        end
+    endtask
+
     // The CPU may read the completed buffer as soon as it accepts ready.
     task check_completed_frame;
         integer k;
@@ -316,12 +357,12 @@ module tb_fft32_dit2;
             impulse_re = 8192 / frame_points;
             impulse_im = -4096 / frame_points;
             for (k = 0; k < frame_points; k = k + 1) begin
-                observed = ram.mem[dest_word+k];
+                observed = ram.sim_read_word(dest_word+k);
                 if (observed !== expected_word(k)) begin
                     $display("bin=%0d RAM=%h expected=%h", k, observed, expected_word(k));
                     fail("FFT result in RAM at ready");
                 end
-                if (dest_word != SOURCE_WORD && ram.mem[SOURCE_WORD+k] !== input_word(k))
+                if (dest_word != source_word && ram.sim_read_word(source_word+k) !== input_word(k))
                     fail("non-overlapping source changed");
 
                 // Closed-form checks independent of the bit-exact model.
@@ -339,16 +380,17 @@ module tb_fft32_dit2;
                             fail("negative saturation");
                 endcase
             end
-            if (ram.mem[SOURCE_WORD-1] !== GUARD || ram.mem[SOURCE_WORD+frame_points] !== GUARD ||
-                ram.mem[dest_word-1] !== GUARD || ram.mem[dest_word+frame_points] !== GUARD)
-                fail("buffer guard word changed");
+            buffer_guards(source_word, 1'b0);
+            if (dest_word != source_word)
+                buffer_guards(dest_word, 1'b0);
         end
     endtask
 
     task run_frame;
         input integer exponent, id;
         input in_place;
-        integer k, cycles, reads, writes, previous_read;
+        integer k, lane, cycles, reads, writes, previous_read;
+        integer read_beats, write_beats, expected_beats;
         reg finished;
         begin
             // Drive only on falling edges. A single low-valid sampling edge
@@ -357,26 +399,39 @@ module tb_fft32_dit2;
             frame_log2 = exponent;
             frame_points = 1 << exponent;
             frame_id = id;
-            dest_word = in_place ? SOURCE_WORD : SEPARATE_DEST_WORD;
+            // Preserve an aligned firmware case. For BANKS >= 4, frame 4
+            // crosses a row on both reads and writes at different offsets.
+            source_word = SOURCE_BASE_WORD + (id % BANKS);
+            dest_word = SEPARATE_DEST_WORD + ((id + 1) % BANKS);
+            if (id == PICO_FRAME)
+                source_word = SOURCE_BASE_WORD;
+            if (id == 4) begin
+                source_word = SOURCE_BASE_WORD + BANKS - 1;
+                dest_word = SEPARATE_DEST_WORD + ((BANKS >= 4) ? BANKS - 3 : 0);
+            end
+            if (in_place)
+                dest_word = source_word;
             prepare_frame(id);
             calculate_reference;
             for (k = 0; k < frame_points; k = k + 1) begin
-                ram.mem[SOURCE_WORD+k] = input_word(k);
+                ram.sim_write_word(source_word+k, input_word(k));
                 if (!in_place)
-                    ram.mem[dest_word+k] = 32'hdead_beef;
+                    ram.sim_write_word(dest_word+k, 32'hdead_beef);
             end
-            ram.mem[SOURCE_WORD-1] = GUARD;
-            ram.mem[SOURCE_WORD+frame_points] = GUARD;
-            ram.mem[dest_word-1] = GUARD;
-            ram.mem[dest_word+frame_points] = GUARD;
+            buffer_guards(source_word, 1'b1);
+            if (!in_place)
+                buffer_guards(dest_word, 1'b1);
 
             pcpi_insn = fft_instruction(exponent);
-            pcpi_rs1 = SOURCE_WORD * 4;
+            pcpi_rs1 = source_word * 4;
             pcpi_rs2 = dest_word * 4;
             pcpi_valid = 1;
             active = 1;
             reads = 0;
             writes = 0;
+            read_beats = 0;
+            write_beats = 0;
+            expected_beats = (frame_points + BANKS - 1) / BANKS;
             cycles = 0;
             previous_read = -1;
             finished = 0;
@@ -392,10 +447,20 @@ module tb_fft32_dit2;
                     fail("unknown PCPI handshake");
                 if (pcpi_wr !== 1'b0)
                     fail("unexpected write to a CPU register");
-                if (previous_read >= 0 && sram_rdata !== input_word(previous_read)) begin
-                    $display("sample=%0d SRAM=%h expected=%h", previous_read,
-                             sram_rdata, input_word(previous_read));
-                    fail("synchronous read data mismatch");
+                if (^sram_en === 1'bx)
+                    fail("unknown SRAM lane enable");
+                // Only lanes requested on the previous rising edge are valid.
+                if (previous_read >= 0) begin
+                    for (lane = 0; lane < BANKS; lane = lane + 1) begin
+                        if (previous_read + lane < frame_points) begin
+                            if (sram_rdata[32*lane +: 32] !== input_word(previous_read + lane)) begin
+                                $display("sample=%0d lane=%0d SRAM=%h expected=%h",
+                                         previous_read + lane, lane, sram_rdata[32*lane +: 32],
+                                         input_word(previous_read + lane));
+                                fail("synchronous read data mismatch");
+                            end
+                        end
+                    end
                 end
                 previous_read = -1;
 
@@ -404,40 +469,57 @@ module tb_fft32_dit2;
                         $display("accepted reads=%0d writes=%0d expected=%0d", reads, writes, frame_points);
                         fail("ready before all expected transfers");
                     end
-                    if (sram_en !== 1'b0)
+                    if (read_beats != expected_beats || write_beats != expected_beats) begin
+                        $display("read_beats=%0d write_beats=%0d expected_per_direction=%0d",
+                                 read_beats, write_beats, expected_beats);
+                        fail("incorrect SRAM beat count");
+                    end
+                    if (sram_en !== NO_LANES)
                         fail("unexpected SRAM access at ready");
                     check_completed_frame;
                     finished = 1;
                 end else begin
-                    if ((reads != 0 || cycles >= 16 || sram_en === 1'b1) && pcpi_wait !== 1'b1)
+                    if ((reads != 0 || cycles >= 16 || sram_en !== NO_LANES) && pcpi_wait !== 1'b1)
                         fail("PCPI wait missing during the command");
-                    case (sram_en)
-                        1'b0: begin end
-                        1'b1: begin
-                            case (sram_we)
-                                4'b0000: begin
-                                    if (writes != 0 || reads >= frame_points ||
-                                        sram_addr !== SOURCE_WORD + reads)
-                                        fail("unexpected read count, order or address");
-                                    previous_read = reads;
-                                    reads = reads + 1;
-                                end
-                                4'b1111: begin
-                                    if (reads != frame_points || writes >= frame_points ||
-                                        sram_addr !== dest_word + writes)
-                                        fail("unexpected write count, order or address");
-                                    if (sram_wdata !== expected_word(writes)) begin
-                                        $display("bin=%0d bus=%h expected=%h", writes,
-                                                 sram_wdata, expected_word(writes));
-                                        fail("incorrect data on SRAM write");
+                    if (sram_en === NO_LANES &&
+                        ((reads > 0 && reads < frame_points) ||
+                         (writes > 0 && writes < frame_points)))
+                        fail("bubble inside a continuous SRAM burst");
+                    if (sram_en !== NO_LANES) begin
+                        case (sram_we)
+                            4'b0000: begin
+                                if (writes != 0 || reads >= frame_points ||
+                                    sram_addr !== source_word + reads)
+                                    fail("unexpected read count, order or address");
+                                if (sram_en !== expected_lanes(reads))
+                                    fail("incorrect read lane mask");
+                                previous_read = reads;
+                                read_beats = read_beats + 1;
+                                for (lane = 0; lane < BANKS; lane = lane + 1)
+                                    if (sram_en[lane])
+                                        reads = reads + 1;
+                            end
+                            4'b1111: begin
+                                if (reads != frame_points || writes >= frame_points ||
+                                    sram_addr !== dest_word + writes)
+                                    fail("unexpected write count, order or address");
+                                if (sram_en !== expected_lanes(writes))
+                                    fail("incorrect write lane mask");
+                                write_beats = write_beats + 1;
+                                for (lane = 0; lane < BANKS; lane = lane + 1) begin
+                                    if (sram_en[lane]) begin
+                                        if (sram_wdata[32*lane +: 32] !== expected_word(writes)) begin
+                                            $display("bin=%0d lane=%0d bus=%h expected=%h", writes,
+                                                     lane, sram_wdata[32*lane +: 32], expected_word(writes));
+                                            fail("incorrect data on SRAM write");
+                                        end
+                                        writes = writes + 1;
                                     end
-                                    writes = writes + 1;
                                 end
-                                default: fail("partial or unknown SRAM byte enables");
-                            endcase
-                        end
-                        default: fail("unknown SRAM enable");
-                    endcase
+                            end
+                            default: fail("partial or unknown SRAM byte enables");
+                        endcase
+                    end
                 end
             end
 
@@ -445,8 +527,9 @@ module tb_fft32_dit2;
             pcpi_valid = 0;
             active = 0;
             completed = completed + 1;
-            $display("PASS frame=%0d N=%0d in_place=%0d reads=%0d writes=%0d cycles=%0d",
-                     frame_id, frame_points, in_place, reads, writes, cycles);
+            $display("PASS frame=%0d N=%0d in_place=%0d reads=%0d writes=%0d cycles=%0d BANKS=%0d read_beats=%0d write_beats=%0d src_word=%0d dst_word=%0d",
+                     frame_id, frame_points, in_place, reads, writes, cycles, BANKS,
+                     read_beats, write_beats, source_word, dest_word);
         end
     endtask
 
@@ -486,6 +569,21 @@ module tb_fft32_dit2;
         try_unsupported(fft_instruction(11));
         try_unsupported(fft_instruction(5) | 32'h0000_1000);
 
+        // 4-byte alignment is sufficient. Reject byte offsets, upper-address
+        // aliases and frames that would wrap from word 16383 to word zero.
+        pcpi_rs1 = 32'h0000_0102;
+        try_unsupported(fft_instruction(2));
+        pcpi_rs1 = 32'h0001_0000;
+        try_unsupported(fft_instruction(5));
+        pcpi_rs1 = 32'h0000_f004;
+        try_unsupported(fft_instruction(10));
+        pcpi_rs1 = 0;
+        pcpi_rs2 = 32'h0000_f004;
+        try_unsupported(fft_instruction(10));
+        pcpi_rs2 = 32'h0000_0101;
+        try_unsupported(fft_instruction(2));
+        pcpi_rs2 = 0;
+
         // Run the original vectors first to preserve the seeded random stream.
         for (pattern = 0; pattern <= PICO_FRAME; pattern = pattern + 1)
             run_frame(5, pattern, (pattern % 2) == 0);
@@ -500,7 +598,7 @@ module tb_fft32_dit2;
         run_frame(2, 4, 1'b0);                  // 1024 -> 4 -> 32 without reset
         run_frame(5, PICO_FRAME, 1'b1);
         repeat (8) @(posedge clk);
-        if (pcpi_wait !== 1'b0 || pcpi_ready !== 1'b0 || sram_en !== 1'b0)
+        if (pcpi_wait !== 1'b0 || pcpi_ready !== 1'b0 || sram_en !== NO_LANES)
             fail("handshake or memory interface remained active after completion");
         if (completed != 55)
             fail("unexpected completed frame count");

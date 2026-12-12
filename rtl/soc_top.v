@@ -2,11 +2,12 @@
 
 // CPU and FFT share 64 KiB of synchronous, true-dual-port memory.
 // CPU byte addresses: 0x0000_0000 through 0x0000_ffff.
-// The existing dispatcher supplies 14-bit word addresses on memory port B.
+// Port B transfers up to BANKS consecutive words per clock.
 module soc_top #(
     parameter MEM_INIT_FILE = "",
     parameter [31:0] PROGADDR_RESET = 32'h0000_0000,
-    parameter [31:0] STACKADDR = 32'h0001_0000
+    parameter [31:0] STACKADDR = 32'h0001_0000,
+    parameter integer BANKS = 4
 ) (
     input  wire clk,
     input  wire resetn,
@@ -16,7 +17,7 @@ module soc_top #(
 );
     // Assert external reset across at least one rising clock edge.
     // Delay release so CPU, dispatcher and memory bridge share several reset
-    // edges. In particular, this drains the dispatcher's decode/wait pipeline.
+    // edges before the first instruction fetch.
     reg [1:0] reset_release;
     always @(posedge clk) begin
         if (!resetn)
@@ -43,11 +44,11 @@ module soc_top #(
     wire        pcpi_wait;
     wire        pcpi_ready;
 
-    wire        fft_sram_en;
+    wire [BANKS-1:0] fft_sram_en;
     wire [ 3:0] fft_sram_we;
     wire [13:0] fft_sram_addr;
-    wire [31:0] fft_sram_wdata;
-    wire [31:0] fft_sram_rdata;
+    wire [32*BANKS-1:0] fft_sram_wdata;
+    wire [32*BANKS-1:0] fft_sram_rdata;
 
     picorv32_new #(
         .ENABLE_PCPI   (1),
@@ -87,7 +88,7 @@ module soc_top #(
         .trace_data  ()
     );
 
-    pcpi_dispatch fft (
+    pcpi_dispatch #(.BANKS(BANKS)) fft (
         .clk         (clk),
         .resetn      (system_resetn),
         .pcpi_valid  (pcpi_valid),
@@ -141,7 +142,8 @@ module soc_top #(
     assign fft_done = system_resetn && pcpi_valid && pcpi_ready;
 
     soc_sram_dp #(
-        .INIT_FILE(MEM_INIT_FILE)
+        .INIT_FILE(MEM_INIT_FILE),
+        .BANKS(BANKS)
     ) sram (
         .clk    (clk),
         .a_en   (cpu_sram_en),
@@ -149,7 +151,7 @@ module soc_top #(
         .a_addr (mem_addr[15:2]),
         .a_wdata(mem_wdata),
         .a_rdata(mem_rdata),
-        .b_en   (system_resetn && fft_sram_en),
+        .b_en   (system_resetn ? fft_sram_en : {BANKS{1'b0}}),
         .b_we   (fft_sram_we),
         .b_addr (fft_sram_addr),
         .b_wdata(fft_sram_wdata),

@@ -1,9 +1,25 @@
-CPU + PCPI FFT：32 / 1024 点周期比较与 Vivado 手动仿真
+多 Bank SRAM、PCPI FFT 与 SoC 的 Vivado 手动仿真
 =====================================================
 
 本目录提供 tb_soc_fft.sv 测试台和手动操作说明，不依赖 Tcl 运行脚本。
 本次只编辑并人工审阅源码，没有运行编译、展开、仿真、综合、lint 或自动功能测试。
 下列 PASS/PERF 行都是预期输出格式，不是已获得的测试结果。
+
+建议按以下顺序在 Simulation Sources 中切换测试顶层，选择 Run All。
+每个顶层都有整数参数 BANKS，默认 4，可选 1、2、4、8、16。修改仿真顶层的
+BANKS 即可向下传递，综合时请在设计顶层 soc_top 单独设置同名参数。
+
+1. sim/tb_soc_sram_dp.v，顶层 tb_soc_sram_dp，仅需 rtl/soc_sram_dp.v。
+   不加载固件。用 A 口填充并回读完整 RAM，交替访问不同 Bank，覆盖字节写、
+   B 口跨行和部分使能、地址末端、合法双口并发。预期 [SRAM PASS] BANKS=4。
+2. ip/fft/tb_fft32_dit2.v，顶层 tb_fft32_dit2。设计源用第三节清单，CPU 和
+   soc_top 可省略。不加载固件。先检查无效指令、未对齐和跨界请求，再做 55 帧
+   PCPI 测试。检查有效 lane、地址、读返回、写数据、连续传输与缓冲区哨兵。
+   预期最后一行包含 PASS: all 55 frames。建议另测 BANKS=8、N=4 的部分组。
+3. sim/tb_soc_fft.sv，顶层 tb_soc_fft。先选 directed 检查跨行和整组对齐，
+   再用同一组 1024 点 hw 固件分别测试 BANKS=1 和 BANKS=4，比较 fft_cycles。
+   如使用另一工作树，务必查看 Vivado 的 Source File Properties，保证 RTL、
+   仿真源、include 目录来自同一分支，并检查 PROJECT_ROOT 指向的固件位置。
 
 一、测试模式与参数
 ------------------
@@ -29,7 +45,8 @@ CPU + PCPI FFT：32 / 1024 点周期比较与 Vivado 手动仿真
 二、固件、MAP 与内存
 -------------------
 先按 sw/README.txt 的构建说明，分别生成同一点数的 sw、hw 固件。
-旧 32 点固件也需要重新构建，以提供新的 fft_points 状态符号。
+本分支沿用包含 fft_points 的 HEX/MAP，无须仅为改变 BANKS 重编固件。
+更早不含 fft_points 符号的 32 点固件仍需重新构建。
 TB 根据 FFT_POINTS 和 FIRMWARE_IMPL 自动读取：
   build/fft1024/sw/firmware.hex 与 firmware.map
   build/fft1024/hw/firmware.hex 与 firmware.map
@@ -108,13 +125,14 @@ Vivado 会编译并展开设计，打开仿真界面；按需点击 Run All，�
 不代表实际等待的墙钟时间，也不代表布局布线后已经达到 100 MHz。
 
 软件版预期输出格式：
-  [SOC FFT PERF] mode=sw N=1024 fft_cycles=实际周期数
+  [SOC FFT PERF] mode=sw N=1024 fft_cycles=实际周期数 BANKS=4
   [SOC FFT PASS] mode=sw N=1024 program_cycles=实际周期数 fft_done_count=0
 
 硬件版：Close Simulation，把 FIRMWARE_IMPL 改为 "hw"，FFT_POINTS 保持 1024。
 确认 build/fft1024/hw 的文件配对，保存后重新打开 Run Behavioral Simulation，
 再点击 Run All。预期输出格式：
-  [SOC FFT PERF] mode=hw N=1024 fft_cycles=实际周期数
+  [SOC FFT] N=1024 BANKS=4 read_groups=256 write_groups=256
+  [SOC FFT PERF] mode=hw N=1024 fft_cycles=实际周期数 BANKS=4
   [SOC FFT PASS] mode=hw N=1024 program_cycles=实际周期数 fft_done_count=1
 
 修改源文件或参数后必须重新编译并展开，不要只点击 Restart。
@@ -134,7 +152,9 @@ TB 检查全部输出、完成标志、trap、访存错误、完成次数和 fft
   加速比 = 软件版 fft_cycles / 硬件版 fft_cycles
 同一输入的准备在计时之外，两版在同一统一函数调用前后读取 CPU 周期计数器。
 fft_cycles 包含调用/返回和计时读取开销，没有扣除空区间基线；
-硬件版还包含 PCPI 控制、1024 次 SRAM 读取及 1024 次写回。
+硬件版还包含 PCPI 控制和 SRAM 读写。每个方向传输 N 个字，共 ceil(N/BANKS)
+组。1024 点在 BANKS=1 时各 1024 组，在 BANKS=4 时各 256 组。32 点在
+BANKS=4 时各 8 组。组数是有效的传输拍数，不等于完整函数周期数。
 program_cycles 还包括复位释放、启动、输入准备和完成上报，只作程序总体观察。
 PCPI 请求到 ready 的周期、纯 FFT 核 start 到结果有效的周期是另外两种口径。
 不要把纯计算核的静态周期估计与软件整个函数调用的 fft_cycles 直接计算加速比。
@@ -144,7 +164,9 @@ PCPI 请求到 ready 的周期、纯 FFT 核 start 到结果有效的周期是�
 fft_cycles_value、fft_points_value、fft_done_count、cycles。
 dut 层可查看 pcpi_valid/pcpi_wait/pcpi_ready、pcpi_insn、pcpi_rs1/rs2、
 fft_sram_en/we/addr/wdata/rdata、trap、mem_fault；cpu 层查看 reg_pc，
-fft 层查看 FFT_STATE、fft_counter、fft_compute_start 和 fft_result_valid。
+fft 层查看 FFT_STATE、group_index、last_group、response_group、read_valid、
+lane_mask、fft_compute_start 和 fft_result_valid。sram 层查看 b_first_q、
+bank 实例内的 b_row、lane 和 qb。fft_sram_en 已为每个 lane 一位的掩码。
 
 六、报错定位
 ------------

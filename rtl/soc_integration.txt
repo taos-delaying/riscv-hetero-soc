@@ -1,4 +1,4 @@
-PicoRV32 + 32 点 FFT：当前版本连接说明
+PicoRV32、可变点数 FFT 与多 Bank SRAM 连接说明
 
 1. 文件和模块层次
 
@@ -7,7 +7,7 @@ PicoRV32 + 32 点 FFT：当前版本连接说明
 soc_top
   cpu  : picorv32_new
   fft  : pcpi_dispatch
-    fft32_dit2_inst1 : fft32_dit2（沿用现有 FFT 及其子模块）
+    fft_top_inst1 : fft_top（FFT4 基级、FFT8 至 FFT1024 合并级）
   sram : soc_sram_dp
 
 CPU 与 dispatcher 是平级模块，CPU 内不实例化 dispatcher。
@@ -41,11 +41,24 @@ soc_top 仅覆盖 ENABLE_PCPI=1、PROGADDR_RESET、STACKADDR。
 
 3. 共享 RAM 和启动
 
-soc_sram_dp 为 16384 x 32 bit，共 64 KiB 的双口同步 RAM 描述。
-CPU 使用 A 口，FFT 使用 B 口，两个端口使用相同 clk。
-字节地址范围：0x00000000 至 0x0000ffff。
-CPU 是 32 位字节地址，RAM 是 14 位字下标，对应 mem_addr[15:2]。
-四个字节写使能保留，支持 CPU 的 byte/halfword/word store。
+soc_top.BANKS 默认为 4，可设为 1、2、4、8、16。该参数传给 pcpi_dispatch
+和 soc_sram_dp。每个 Bank 是 (16384 / BANKS) × 32 位的同步真双口 RAM。
+所有 Bank 同步使用 clk。总容量保持 64 KiB，字节地址 0x0000 至 0xffff。
+
+字地址 w 的 Bank 编号为 w % BANKS，行号为 w / BANKS 的整数部分。
+CPU A 口每次选择一个 Bank。a_addr = mem_addr[15:2]，a_we 仍为四个字节使能。
+4 Bank 下，mem_addr[3:2] 选择 Bank，mem_addr[15:4] 为行号。
+返回数据由与读请求同沿锁存的 a_bank_q 选择，支持连续访问不同 Bank。
+
+FFT B 口的 b_addr 是本组首字地址。b_en[j] 控制第 j 个连续字，物理地址
+为 b_addr+j。b_we[3:0] 是所有有效 lane 共用的字节写使能，FFT 读用 0，
+写用 0xf。第 j 个样本对应总线 [32*j +: 32]，低 16 位实部，高 16 位虚部。
+读数据在请求沿后更新。每次使用锁存的 b_first_q 把物理 Bank 输出恢复到
+样本顺序。无效 lane 不访问存储器，其返回值不可使用。
+
+4 Bank 下，0xdc 字节地址对应第 55 个字（从 0 计）。一次读取依次访问
+Bank 3 行 13、Bank 0 行 14、Bank 1 行 14、Bank 2 行 14。写入走相反的数据
+排列。任意 4 字节对齐的缓冲区均可跨行，软件无须把首地址取整到 16 字节。
 
 默认复位 PC=0x00000000，默认初始栈指针=0x00010000（RAM 末尾后一字节，
 供向低地址增长的栈使用）。程序链接地址和数据布局应与上述配置一致。
@@ -53,7 +66,9 @@ CPU 是 32 位字节地址，RAM 是 14 位字下标，对应 mem_addr[15:2]。
 
 MEM_INIT_FILE 参数指定 readmemh 格式的程序镜像，每项为一个 32 位十六进制
 字。它是 FPGA 配置时初始化机制；空字符串不加载程序，复位也不清空或重载 RAM。
-本次未生成软件镜像，需要你后续提供与此地址布局匹配的程序。
+INIT_FILE 非空时，每个 Bank 从线性镜像挑选对应的字。现有 SoC 行为测试台
+保持参数为空，通过 sim_write_word 和 sim_read_word 装载并逐字核对同一格式。
+非空 INIT_FILE 的板级初始化和 BRAM 推断还需在目标 Vivado 版本中确认。
 soc_sram_dp 是 FPGA RAM 推断描述；用于 ASIC 时，应换成对应 SRAM 宏和加载方式。
 
 CPU 访存：第一个沿由 RAM 接收请求、更新读数据并置 pending；
@@ -63,15 +78,18 @@ CPU 地址越界时锁存 mem_fault，禁止该次 RAM 访问，并保持不应�
 
 4. FFT 使用约定
 
-沿用现有 pcpi_dispatch，不修改其实现；当前仅按 32 点功能使用。
-rs1 是输入缓冲区字节地址，rs2 是输出缓冲区字节地址。
-二者均需 4 字节对齐；每个缓冲区需要连续 128 字节，起始地址不大于 0x0000ff80。
-dispatcher 当前直接截取 [15:2]，不会检查高位、对齐或缓冲区跨界，需由软件保证。
-每个样本占一字，低 16 位为实部，高 16 位为虚部，沿用现有定点格式。
+opcode=0101011，funct3=000，bits[31:29]=010，bits[28:25]=log2(N)。
+支持 4 至 1024 点的 2 的幂。rs1 和 rs2 分别是源和目的字节地址，允许同址。
+两端均须 4 字节对齐，且首地址不超过 65536-4*N。检查通过后才锁存首字地址。
+对齐、范围或编码错误时不接管该 PCPI 指令，不产生 SRAM 访问。当前 CPU 配置
+会对无人应答的指令超时陷入 trap。代码、栈、其他数据的隔离仍由软件负责。
 
-只发送当前 32 点编码：opcode=0101011，funct3=000，bits[31:29]=010，
-bits[28:25]=0101。pcpi_wr=0，因此不向 CPU 通用寄存器写回结果，结果写入 RAM。
-指令阻塞到 FFT 结果写回完成，再通过 PCPI ready 结束。
+IDLE 在接收时保存源、目的和点数。SETUP 计算末组编号 (N-1)/BANKS 和
+有效 lane。READ 连续发读请求，下一拍按 response_group 保存返回数据。
+DRAIN 收完末组，LAUNCH 拉高一拍 start。COMPUTE 等待 result_valid 后，
+WRITE 连续写回。完成末写后经过 FINISH 和 ACK，才允许 CPU 取用结果。
+pcpi_wr 始终为 0。4 Bank 的 4 点 FFT 只需一组读、一组写。BANKS>N 时只有
+低 N 个 lane 有效。每个有效请求后地址按 BANKS 个字推进，末组不再递增。
 
 RAM B 口每次使能都必须在该沿接受请求，读数据在该沿之后更新；没有 ready/stall。
 当前 RAM 接口满足这一固定时序。替换为外部 SRAM 宏时需保持同样的延迟约定。
@@ -83,7 +101,7 @@ FFT 输出不能覆盖正在执行或预取的代码。CPU 在 FFT 指令结束�
 
 clk：系统时钟。
 resetn：低有效，至少覆盖一个上升沿；内部再延后两个时钟释放公共复位，
-        让 CPU、dispatcher 和访存转换逻辑一起恢复，并清空 dispatcher 的等待流水。
+        让 CPU、dispatcher 和访存转换逻辑一起恢复，并清空未完成的读返回。
 trap：CPU trap 或 CPU 访存越界故障。
 mem_fault：仅表示 CPU 访存越界故障，保持到复位。
 fft_done：PCPI 完成握手期间的有效脉冲，可供外部观察，不是中断请求。
@@ -94,6 +112,12 @@ rtl/picorv32_new.v
 rtl/soc_top.v
 rtl/soc_sram_dp.v
 rtl/pcpi_dispatch.v
+ip/fft/fft_top.v
+ip/fft/fft1024_dit2.v
+ip/fft/fft512_dit2.v
+ip/fft/fft256_dit2.v
+ip/fft/fft128_dit2.v
+ip/fft/fft64_dit2.v
 ip/fft/fft32_dit2.v
 ip/fft/fft16_dit2.v
 ip/fft/fft8_dit2.v
@@ -101,7 +125,7 @@ ip/fft/fft4_dit4.v
 ip/fft/butterfly_radix2_dit.v
 
 包含目录：ip/fft；所需头文件：common_func.vh。
-fft16_dit2 是 fft32_dit2 的内部子模块，仍需加入；这不代表开放了 16 点指令功能。
+上述各级由 fft_top 组装。手动仿真顶层和验证顺序见 sim/README.txt。
 新顶层不依赖 rtl/picorv32.v 或 ip/picorv32/picorv32.v。
 不要把 tb_fft32_dit2.v 当作设计顶层。
 

@@ -12,14 +12,16 @@ module tb_soc_fft #(
     parameter integer FFT_POINTS = 32,
     parameter bit PRINT_BINS = (FFT_POINTS == 32),
     parameter integer MAX_CYCLES = (FIRMWARE_IMPL == "directed") ? 2048 :
-                                   ((FFT_POINTS == 1024) ? 10000000 : 1000000)
+                                   ((FFT_POINTS == 1024) ? 10000000 : 1000000),
+    parameter integer BANKS = 4
 ) ();
 
     localparam integer RAM_WORDS = 16384;
     localparam integer FFT_BUFFER_BYTES = 4 * FFT_POINTS;
     localparam integer POST_DONE_CYCLES = 128;
     // 指令使用字节地址，SRAM B 端口使用字地址。
-    localparam [11:0] SRC16 = 12'h100, DST16 = 12'h200;
+    // FFT16 特意只按字对齐，读写跨越 bank 行边界。FFT32 保留整组对齐用例。
+    localparam [11:0] SRC16 = 12'h104, DST16 = 12'h20c;
     localparam [11:0] SRC32 = 12'h300, DST32 = 12'h400, DONE_ADDR = 12'h500;
     localparam [31:0] SENTINEL = 32'hdeadbeef;
     localparam real PI = 3.14159265358979323846;
@@ -44,27 +46,25 @@ module tb_soc_fft #(
     integer word_index;
     integer guard_cycle;
     bit saw_done = 1'b0;
-    bit directed_active = 1'b0;
-    bit directed_wait_seen = 1'b0;
-    integer reads = 0;
-    integer writes = 0;
+    bit fft_active = 1'b0;
+    bit wait_seen = 1'b0;
+    integer read_groups = 0;
+    integer write_groups = 0;
+    integer pending_read = -1;
 
     // 先在 TB 内加载并检查镜像，再逐字写入 DUT，分开定位文件读取与 RAM 赋值问题。
     reg [31:0] firmware_image [0:RAM_WORDS-1];
 
-    // 便于波形观察关键位置，不记录整个 64 KiB RAM。
-    wire [31:0] completion_value;
-    wire [31:0] sample0_value;
-    wire [31:0] fft_cycles_value;
-    wire [31:0] fft_points_value;
-    assign completion_value = dut.sram.mem[done_word_index];
-    assign sample0_value = dut.sram.mem[samples_word_index];
-    assign fft_cycles_value = dut.sram.mem[fft_cycles_word_index];
-    assign fft_points_value = dut.sram.mem[fft_points_word_index];
+    // 每个上升沿 NBA 更新后显式采样，避免依赖跨层次函数的隐式敏感列表。
+    reg [31:0] completion_value;
+    reg [31:0] sample0_value;
+    reg [31:0] fft_cycles_value;
+    reg [31:0] fft_points_value;
 
     // 本测试台是唯一镜像加载入口。保持 DUT 参数为空，避免重复 $readmemh。
     soc_top #(
-        .MEM_INIT_FILE("")
+        .MEM_INIT_FILE(""),
+        .BANKS(BANKS)
     ) dut (
         .clk(clk),
         .resetn(resetn),
@@ -158,55 +158,93 @@ module tb_soc_fft #(
         end
     endtask
 
-    // 在有效上升沿的 NBA 更新前观察总线，与 CPU 和同步 RAM 实际采样的拍一致。
-    task automatic monitor_directed_edge;
-        integer n, src, dst;
-        reg [31:0] insn;
+    function automatic [31:0] firmware_bin(input integer k);
+        firmware_bin = (k == 0) ? 32'h00004000 : 32'h00000000;
+    endfunction
+
+    // 在有效上升沿的 NBA 更新前观察本拍请求及上一拍的同步读返回。
+    task automatic monitor_fft_edge;
+        integer n, src, dst, groups, lanes, lane, k;
+        reg [31:0] insn, expected, word;
+        reg [BANKS-1:0] expected_en;
         begin
-            n = (fft_done_count == 0) ? 16 : 32;
-            src = (n == 16) ? SRC16 : SRC32;
-            dst = (n == 16) ? DST16 : DST32;
-            insn = (n == 16) ? fft_instruction(4, 5, 6) : fft_instruction(5, 7, 8);
+            if (mode == "directed") begin
+                n = (fft_done_count == 0) ? 16 : 32;
+                src = (n == 16) ? SRC16 : SRC32;
+                dst = (n == 16) ? DST16 : DST32;
+                insn = (n == 16) ? fft_instruction(4, 5, 6) : fft_instruction(5, 7, 8);
+            end else begin
+                n = FFT_POINTS;
+                src = 4 * samples_word_index;
+                dst = src;
+                // 硬件固件原地计算，两操作数使用编译器分配的同一个寄存器。
+                insn = fft_instruction($clog2(FFT_POINTS), dut.pcpi_insn[19:15], dut.pcpi_insn[19:15]);
+            end
+            // 点数和 bank 数均为 2 的幂；仅 N < BANKS 时存在不足一组的传输。
+            groups = (n + BANKS - 1) / BANKS;
+            lanes = (n < BANKS) ? n : BANKS;
+            expected_en = {BANKS{1'b1}} >> (BANKS - lanes);
             if ((^{dut.pcpi_valid, dut.pcpi_ready, dut.pcpi_wait, dut.sram.b_en}) === 1'bx)
                 fail("X/Z on PCPI or SRAM enable");
             if (dut.pcpi_valid) begin
-                if (fft_done_count >= 2 || dut.pcpi_insn !== insn ||
+                if (fft_done_count >= ((mode == "directed") ? 2 : 1) ||
+                    (^dut.pcpi_insn === 1'bx) || dut.pcpi_insn !== insn ||
                     dut.pcpi_rs1 !== src || dut.pcpi_rs2 !== dst)
                     fail($sformatf("Unexpected PCPI request insn=%h src=%h dst=%h",
                                    dut.pcpi_insn, dut.pcpi_rs1, dut.pcpi_rs2));
-                directed_active = 1;
-                if (directed_wait_seen && !dut.pcpi_wait && !dut.pcpi_ready)
+                fft_active = 1;
+                if (wait_seen && !dut.pcpi_wait && !dut.pcpi_ready)
                     fail("PCPI wait dropped before ready");
-                if (dut.pcpi_wait) directed_wait_seen = 1;
-            end else if (directed_active || dut.pcpi_ready)
+                if (dut.pcpi_wait) wait_seen = 1;
+            end else if (fft_active || dut.pcpi_ready)
                 fail("PCPI valid dropped before ready, or ready asserted without valid");
 
-            if (dut.sram.b_en) begin
-                if (!directed_active) fail("SRAM B access outside an FFT instruction");
+            if (pending_read >= 0) begin
+                for (lane = 0; lane < lanes; lane = lane + 1) begin
+                    k = pending_read + lane;
+                    expected = (mode == "directed") ? firmware_image[src/4 + k] : 32'h00004000;
+                    word = dut.sram.b_rdata[32*lane +: 32];
+                    if (word !== expected)
+                        fail($sformatf("Bad read N=%0d k=%0d expected=%h actual=%h", n, k, expected, word));
+                end
+                pending_read = -1;
+            end
+
+            if (|dut.sram.b_en) begin
+                if (!fft_active || dut.pcpi_ready) fail("SRAM B access outside the FFT transfer window");
+                if (dut.sram.b_en !== expected_en)
+                    fail($sformatf("Bad SRAM lane mask N=%0d expected=%h actual=%h", n, expected_en, dut.sram.b_en));
                 case (dut.sram.b_we)
                     4'h0: begin
-                        if (writes != 0 || reads >= n || dut.sram.b_addr !== src/4 + reads)
-                            fail($sformatf("Unexpected read N=%0d index=%0d word_addr=%h", n, reads, dut.sram.b_addr));
-                        reads = reads + 1;
+                        if (write_groups != 0 || read_groups >= groups || dut.sram.b_addr !== src/4 + BANKS*read_groups)
+                            fail($sformatf("Unexpected read N=%0d group=%0d word_addr=%h", n, read_groups, dut.sram.b_addr));
+                        pending_read = BANKS * read_groups;
+                        read_groups = read_groups + 1;
                     end
                     4'hf: begin
-                        if (reads != n || writes >= n || dut.sram.b_addr !== dst/4 + writes)
-                            fail($sformatf("Unexpected write N=%0d index=%0d word_addr=%h", n, writes, dut.sram.b_addr));
-                        check_directed_bin(n, writes, dut.sram.b_wdata);
-                        writes = writes + 1;
+                        if (read_groups != groups || write_groups >= groups || dut.sram.b_addr !== dst/4 + BANKS*write_groups)
+                            fail($sformatf("Unexpected write N=%0d group=%0d word_addr=%h", n, write_groups, dut.sram.b_addr));
+                        for (lane = 0; lane < lanes; lane = lane + 1) begin
+                            k = BANKS * write_groups + lane;
+                            word = dut.sram.b_wdata[32*lane +: 32];
+                            if (mode == "directed") check_directed_bin(n, k, word);
+                            else if (word !== firmware_bin(k))
+                                fail($sformatf("Bad write N=%0d k=%0d expected=%h actual=%h", n, k, firmware_bin(k), word));
+                        end
+                        write_groups = write_groups + 1;
                     end
                     default: fail($sformatf("Partial or unknown SRAM B write mask %h", dut.sram.b_we));
                 endcase
             end
             if (dut.pcpi_valid && dut.pcpi_ready) begin
-                if (!directed_wait_seen || dut.pcpi_wr !== 1'b0 || reads != n || writes != n)
-                    fail($sformatf("Bad FFT%0d handshake reads=%0d writes=%0d wait_seen=%b wr=%b",
-                                   n, reads, writes, directed_wait_seen, dut.pcpi_wr));
-                $display("[SOC FFT] FFT%0d completed with %0d reads and %0d writes", n, reads, writes);
-                directed_active = 0;
-                directed_wait_seen = 0;
-                reads = 0;
-                writes = 0;
+                if (!wait_seen || dut.pcpi_wr !== 1'b0 || read_groups != groups || write_groups != groups)
+                    fail($sformatf("Bad FFT%0d handshake read_groups=%0d write_groups=%0d wait_seen=%b wr=%b",
+                                   n, read_groups, write_groups, wait_seen, dut.pcpi_wr));
+                $display("[SOC FFT] N=%0d BANKS=%0d read_groups=%0d write_groups=%0d", n, BANKS, read_groups, write_groups);
+                fft_active = 0;
+                wait_seen = 0;
+                read_groups = 0;
+                write_groups = 0;
             end
         end
     endtask
@@ -415,6 +453,15 @@ module tb_soc_fft #(
         end
     endtask
 
+    task automatic sample_ram;
+        begin
+            completion_value = dut.sram.sim_read_word(done_word_index);
+            sample0_value = dut.sram.sim_read_word(samples_word_index);
+            fft_cycles_value = dut.sram.sim_read_word(fft_cycles_word_index);
+            fft_points_value = dut.sram.sim_read_word(fft_points_word_index);
+        end
+    endtask
+
     task automatic check_firmware_points;
         begin
             if (fft_points_value !== FFT_POINTS)
@@ -438,9 +485,12 @@ module tb_soc_fft #(
                 accepted_fft = dut.pcpi_valid && dut.pcpi_ready;
                 if ((^accepted_fft === 1'bx) || fft_done !== accepted_fft)
                     fail("FFT completion does not match PCPI valid/ready at the sampling edge");
-                if (accepted_fft && dut.sram.b_en !== 1'b0 && dut.sram.b_we !== 4'b0000)
-                    fail("PCPI completed while the FFT SRAM port could still be writing");
-                if (mode == "directed") monitor_directed_edge();
+                if (mode == "sw") begin
+                    if (dut.sram.b_en !== {BANKS{1'b0}})
+                        fail("Unexpected SRAM B access during software FFT");
+                end else begin
+                    monitor_fft_edge();
+                end
                 if (accepted_fft) begin
                     fft_done_count = fft_done_count + 1;
                     $display("[SOC FFT] FFT completion at cycle %0d", cycles);
@@ -458,6 +508,7 @@ module tb_soc_fft #(
 
             // CPU 写入的应用完成标志和计数器在 NBA 之后读取。
             #1;
+            sample_ram();
             if (dut.system_resetn === 1'b1) begin
                 if (mem_fault !== 1'b0)
                     fail($sformatf("Memory fault/X: pc=0x%08h mem_addr=0x%08h",
@@ -482,8 +533,8 @@ module tb_soc_fft #(
         begin
             base = (n == 16) ? DST16/4 : DST32/4;
             for (k = 0; k < n; k = k + 1)
-                check_directed_bin(n, k, dut.sram.mem[base + k]);
-            if (dut.sram.mem[base - 1] !== SENTINEL || dut.sram.mem[base + n] !== SENTINEL)
+                check_directed_bin(n, k, dut.sram.sim_read_word(base + k));
+            if (dut.sram.sim_read_word(base - 1) !== SENTINEL || dut.sram.sim_read_word(base + n) !== SENTINEL)
                 fail($sformatf("FFT%0d changed a guard word", n));
         end
     endtask
@@ -498,8 +549,8 @@ module tb_soc_fft #(
         begin
             errors = 0;
             for (k = 0; k < FFT_POINTS; k = k + 1) begin
-                actual = dut.sram.mem[samples_word_index + k];
-                expected = (k == 0) ? 32'h00004000 : 32'h00000000;
+                actual = dut.sram.sim_read_word(samples_word_index + k);
+                expected = firmware_bin(k);
                 real_component = $signed(actual[15:0]);
                 imag_component = $signed(actual[31:16]);
                 if (print_bins && PRINT_BINS)
@@ -520,6 +571,8 @@ module tb_soc_fft #(
     endtask
 
     initial begin
+        if (BANKS != 1 && BANKS != 2 && BANKS != 4 && BANKS != 8 && BANKS != 16)
+            fail("BANKS must be 1, 2, 4, 8 or 16");
         if (mode != "directed" && mode != "sw" && mode != "hw")
             fail("FIRMWARE_IMPL must be directed, sw or hw");
         if (mode != "directed" && FFT_POINTS != 32 && FFT_POINTS != 1024)
@@ -547,22 +600,23 @@ module tb_soc_fft #(
 
         // 镜像完整性检查通过后才写入 DUT；CPU 此时仍处于复位状态。
         for (word_index = 0; word_index < RAM_WORDS; word_index = word_index + 1)
-            dut.sram.mem[word_index] = firmware_image[word_index];
+            dut.sram.sim_write_word(word_index, firmware_image[word_index]);
         for (word_index = 0; word_index < RAM_WORDS; word_index = word_index + 1)
-            if (dut.sram.mem[word_index] !== firmware_image[word_index])
+            if (dut.sram.sim_read_word(word_index) !== firmware_image[word_index])
                 fail($sformatf("RAM copy failed: word=%0d expected=%08h actual=%08h",
-                               word_index, firmware_image[word_index], dut.sram.mem[word_index]));
-        $display("[SOC FFT] Loaded and verified %0d RAM words", RAM_WORDS);
-        if (dut.sram.mem[done_word_index] !== 32'd0)
+                               word_index, firmware_image[word_index], dut.sram.sim_read_word(word_index)));
+        $display("[SOC FFT] Loaded and verified %0d RAM words, BANKS=%0d", RAM_WORDS, BANKS);
+        sample_ram();
+        if (completion_value !== 32'd0)
             fail("Completion flag is not zero in the initial image; check HEX/MAP pairing");
-        if (mode != "directed" && dut.sram.mem[fft_cycles_word_index] !== 32'd0)
+        if (mode != "directed" && fft_cycles_value !== 32'd0)
             fail("fft_cycles is not zero in the initial image; check HEX/MAP pairing");
-        if (mode != "directed" && dut.sram.mem[fft_points_word_index] !== 32'd0)
+        if (mode != "directed" && fft_points_value !== 32'd0)
             fail("fft_points is not zero in the initial image; check HEX/MAP pairing");
 
         repeat (10) @(posedge clk);
         @(negedge clk);
-        if (dut.system_resetn !== 1'b0 || dut.sram.b_en !== 1'b0 ||
+        if (dut.system_resetn !== 1'b0 || dut.sram.b_en !== {BANKS{1'b0}} ||
             dut.pcpi_ready !== 1'b0 || dut.pcpi_wait !== 1'b0 || fft_done !== 1'b0)
             fail("PCPI or FFT SRAM port active during reset");
         resetn = 1'b1;
@@ -573,9 +627,11 @@ module tb_soc_fft #(
                 saw_done = 1;
                 done_cycle = cycles;
                 if (mode == "directed") begin
-                    if (fft_done_count != 2 || directed_active)
+                    if (fft_done_count != 2 || fft_active)
                         fail("Program completion flag arrived before both FFT instructions retired");
                 end else begin
+                    if (mode == "hw" && (fft_done_count != 1 || fft_active))
+                        fail("Program completion flag arrived before the hardware FFT retired");
                     check_firmware_points();
                     measured_fft_cycles = fft_cycles_value;
                     if ((^measured_fft_cycles === 1'bx) || measured_fft_cycles == 0)
@@ -600,7 +656,7 @@ module tb_soc_fft #(
             if (fft_done_count != ((mode == "hw") ? 1 : 0))
                 fail("FFT completion count does not match the selected firmware");
             check_firmware_bins(1);
-            $display("[SOC FFT PERF] mode=%s N=%0d fft_cycles=%0d", mode, FFT_POINTS, measured_fft_cycles);
+            $display("[SOC FFT PERF] mode=%s N=%0d fft_cycles=%0d BANKS=%0d", mode, FFT_POINTS, measured_fft_cycles, BANKS);
             $display("[SOC FFT] fft_cycles includes call/return and timing overhead; hardware also includes PCPI and SRAM transfers. program_cycles includes startup/input preparation.");
             $display("[SOC FFT PASS] mode=%s N=%0d program_cycles=%0d fft_done_count=%0d",
                      mode, FFT_POINTS, done_cycle, fft_done_count);
