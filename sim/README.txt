@@ -1,22 +1,22 @@
-CPU + PCPI FFT：32 / 1024 点周期比较与 Vivado 手动仿真
+8-bank SRAM 与 FFT8-SDF 的 SoC 和 PCPI 行为仿真
 =====================================================
 
-本目录提供 tb_soc_fft.sv 测试台和手动操作说明，不依赖 Tcl 运行脚本。
-本次只编辑并人工审阅源码，没有运行编译、展开、仿真、综合、lint 或自动功能测试。
-下列 PASS/PERF 行都是预期输出格式，不是已获得的测试结果。
+本目录提供 SoC 测试台 tb_soc_fft.sv。独立的 PCPI 测试台位于 ip/fft。
+下文给出了预期输出格式。实际周期数和是否通过以本地仿真日志为准。
 
 一、测试模式与参数
 ------------------
-测试台默认 FIRMWARE_IMPL="directed"，运行内建 RV32I 程序，依次发出
-16 点和 32 点 FFT 指令，无需 HEX/MAP。这个分支不用于软硬件性能比较，
-也不会因为 FFT_POINTS=1024 而把内建指令改成 1024 点。
+tb_soc_fft 默认使用 FIRMWARE_IMPL="hw" 和 FFT_POINTS=1024。
+三种模式共用同一个仿真顶层，均保留 64 KiB 的 8-bank 共享 SRAM。
 
-固件比较使用同一测试台的另外两个模式：
-  FIRMWARE_IMPL="sw"：CPU 执行软件 FFT，预期硬件 FFT 完成次数为 0。
-  FIRMWARE_IMPL="hw"：CPU 调用 PCPI FFT，预期硬件 FFT 完成次数为 1。
+  "directed" 由测试台生成程序，CPU 连续发出 16、32、4、8、128 和 1024 点指令。
+             不依赖 firmware.hex 或 firmware.map，仍需要旋转因子 ROM 文件。
+             FFT_POINTS 不改变这六条指令的点数。定向用例不用于性能比较。
+  "sw"       CPU 执行软件 FFT，预期硬件 FFT 完成次数为 0。
+  "hw"       CPU 调用 PCPI FFT，预期硬件 FFT 完成次数为 1。
 
 在 tb_soc_fft.sv 开头设置参数，保存后重新启动行为仿真：
-  FFT_POINTS：支持 32 或 1024，默认 32；必须与固件构建的 FFT_POINTS 相同。
+  FFT_POINTS 支持 32 或 1024，默认 1024。固件模式下必须与固件构建点数相同。
   PROJECT_ROOT：默认 D:/taosh/Documents/vivado/riscv-hetero-soc。
                 移动仓库后修改，路径使用正斜杠。
   PRINT_BINS：默认在 32 点时为 1，在 1024 点时为 0。
@@ -52,8 +52,9 @@ RAM 仍为 64 KiB（16384 个 32 位字），没有随 FFT 点数扩大。
 TB 用 $fgets 逐行读取 HEX，支持 LF/CRLF、首尾空格/TAB和空行。
 每个非空行必须只有 1..8 位十六进制数字；不接受 Intel HEX、@地址、
 注释或 X/Z。字数必须恰好为 16384。解析通过后才复制到 SRAM 并回读比较。
-TB 是唯一镜像加载入口，soc_top 的 MEM_INIT_FILE 保持空串。
-不需要 plusargs，也不需要把 HEX/MAP 导入为 HDL 源文件。
+TB 将固件按字地址分散到八个 Bank。字 i 对应 bank[i % 8].mem[i / 8]。
+soc_top 的 MEM_INIT_FILE 保持空串。固件 HEX/MAP 由 TB 读取，无需添加到工程。
+fft_twiddle_4096.hex 单独用于级间旋转因子 ROM 初始化。
 
 三、Vivado 工程与设计源文件
 --------------------------
@@ -61,35 +62,35 @@ TB 是唯一镜像加载入口，soc_top 的 MEM_INIT_FILE 保持空串。
 本阶段无需 XDC、Run Synthesis、Run Implementation 或 Generate Bitstream。
 通过 Add Sources -> Add or Create Design Sources 添加以下仓库源文件：
   rtl/picorv32_new.v
-  rtl/pcpi_dispatch.v
+  rtl/pcpi.v
   rtl/soc_sram_dp.v
   rtl/soc_top.v
-  ip/fft/fft_top.v
+  ip/fft/fft8_sdf.v
+  ip/fft/fft8_stream.v
+  ip/fft/fft_complex_mul.v
+  ip/fft/fft_twiddle_rom.v
+  ip/fft/fft_sdf_stage.v
   ip/fft/fft4_dit4.v
   ip/fft/fft8_dit2.v
-  ip/fft/fft16_dit2.v
-  ip/fft/fft32_dit2.v
-  ip/fft/fft64_dit2.v
-  ip/fft/fft128_dit2.v
-  ip/fft/fft256_dit2.v
-  ip/fft/fft512_dit2.v
-  ip/fft/fft1024_dit2.v
   ip/fft/butterfly_radix2_dit.v
   ip/fft/common_func.vh
 
 以上路径相对于 PROJECT_ROOT。取消 Copy sources into project，避免使用旧副本。
 已添加的文件不用重复添加。使用 picorv32_new.v，不需要旧 picorv32.v。
-当前 dispatcher 连接 fft_top，需要 4～1024 点的全部相关级；
-即使选择 32 点固件，也不要从当前设计源集中删除 64～1024 点模块。
-common_func.vh 的 File Type 保持 Verilog Header，不勾选 Global Include；
-模块内部通过 `include 使用它。在 Design Sources 下将 soc_top 设为顶层。
+pcpi_dispatch 只启用 rtl/pcpi.v 的定义，避免同时启用 pcpi_dispatch.v 和 my_pcpi.v。
+使用 soc_top 作为设计顶层。保留 ip/fft/fft_twiddle_4096.hex 作为 ROM 初始化文件，
+确保仿真可以按 fft_twiddle_4096.hex 这个文件名加载它。
+将 ip/fft/tb_fft_banked.vh 作为仿真头文件加入 Simulation Sources。
+它和 common_func.vh 的 File Type 均为 Verilog Header，均不勾选 Global Include。
+两个测试台各自在模块内部指定 SRAM 实例，再通过 `include 引入共用读写函数。
 
 通过 Add Sources -> Add or Create Simulation Sources 添加 sim/tb_soc_fft.sv。
 取消 Copy sources into project，保留 Include all design sources for simulation。
 文件类型必须为 SystemVerilog。在 Simulation Sources 下将 tb_soc_fft 设为顶层。
-独立的 ip/fft/tb_fft32_dit2.v 不需要作为本次 SoC 仿真顶层。
-该独立测试台虽保留旧文件名，其源代码已包含 4～1024 点的 PCPI/RAM 用例；
-这并不表示这些用例已经在本次修改后运行通过。
+如需单独检查 PCPI、SRAM 和计算核，可添加 ip/fft/tb_fft32_dit2.v，
+切换仿真顶层为 tb_fft32_dit2。此模式无需 CPU 固件，包含 4～4096 点共 61 帧，
+用独立的定点参考算法检查每个有效 Lane、写回后的 RAM 和缓冲区边界。
+两个仿真顶层每次只选一个。
 
 在 Settings -> Simulation -> Compilation 的 Verilog include 搜索路径中添加：
   D:/taosh/Documents/vivado/riscv-hetero-soc/ip/fft
@@ -120,7 +121,8 @@ Vivado 会编译并展开设计，打开仿真界面；按需点击 Run All，�
 修改源文件或参数后必须重新编译并展开，不要只点击 Restart。
 Restart 只重新运行当前已展开的设计，可能保留旧模式或旧点数。
 如需比较 32 点，将两次仿真的 FFT_POINTS 都设为 32，并使用重新构建的对应固件。
-默认 directed 分支仍可单独运行，用于内建 16/32 点指令通路检查。
+如暂时没有固件，使用 FIRMWARE_IMPL="directed"。预期 fft_done_count=6。
+对冲激频谱的轴向频点逐位比较，非轴向频点实部、虚部分别允许 1.1 LSB 误差。
 
 五、周期与输出的含义
 --------------------
@@ -134,9 +136,10 @@ TB 检查全部输出、完成标志、trap、访存错误、完成次数和 fft
   加速比 = 软件版 fft_cycles / 硬件版 fft_cycles
 同一输入的准备在计时之外，两版在同一统一函数调用前后读取 CPU 周期计数器。
 fft_cycles 包含调用/返回和计时读取开销，没有扣除空区间基线；
-硬件版还包含 PCPI 控制、1024 次 SRAM 读取及 1024 次写回。
+硬件版还包含 PCPI 控制和 SRAM 访问。1024 点对应 B 口 128 拍读、128 拍写。
+TB 按 Tile 行序检查读地址，在下一拍检查各 Lane 数据，并按组号位反转检查写地址。
 program_cycles 还包括复位释放、启动、输入准备和完成上报，只作程序总体观察。
-PCPI 请求到 ready 的周期、纯 FFT 核 start 到结果有效的周期是另外两种口径。
+PCPI 请求到 ready 的周期、FFT 核从首拍 in_valid 到首拍 out_valid 的周期另计。
 不要把纯计算核的静态周期估计与软件整个函数调用的 fft_cycles 直接计算加速比。
 32 位周期差使用无符号减法，测量区间须短于 2^32 周期。
 
@@ -144,7 +147,8 @@ PCPI 请求到 ready 的周期、纯 FFT 核 start 到结果有效的周期是�
 fft_cycles_value、fft_points_value、fft_done_count、cycles。
 dut 层可查看 pcpi_valid/pcpi_wait/pcpi_ready、pcpi_insn、pcpi_rs1/rs2、
 fft_sram_en/we/addr/wdata/rdata、trap、mem_fault；cpu 层查看 reg_pc，
-fft 层查看 FFT_STATE、fft_counter、fft_compute_start 和 fft_result_valid。
+dut.fft 层查看 FFT_STATE、rd_counter、wr_counter、read_valid 和 result_valid。
+dut.fft.core 层查看 in_index、column、mixed、out_valid 和 out_data。
 
 六、报错定位
 ------------
@@ -159,6 +163,7 @@ HEX read failed / invalid character / word count mismatch：核对逐字 HEX 格
 Parsed HEX buffer is unknown：镜像本地数组仍有未知值。
 RAM copy failed：本地镜像通过解析，但复制到 SRAM 后回读不一致。
 超时：查看完成标志、fft_points_value、reg_pc 与首次异常，不要只增加上限。
-找不到 common_func.vh：检查 Compilation 的 include 路径。
+找不到 common_func.vh 或 tb_fft_banked.vh 时，检查仿真 include 路径是否包含 ip/fft。
+若报告 Twiddle ROM 出现 X/Z，检查 fft_twiddle_4096.hex 的文件名与仿真可见性。
 
-本次没有生成新的运行日志或实测周期。历史 build/soc_sim 日志不代表当前版本的结果。
+历史 build/soc_sim 日志不代表当前版本的结果。

@@ -43,11 +43,11 @@ module soc_top #(
     wire        pcpi_wait;
     wire        pcpi_ready;
 
-    wire        fft_sram_en;
+    wire [ 7:0] fft_sram_en;
     wire [ 3:0] fft_sram_we;
     wire [13:0] fft_sram_addr;
-    wire [31:0] fft_sram_wdata;
-    wire [31:0] fft_sram_rdata;
+    wire [255:0] fft_sram_wdata;
+    wire [255:0] fft_sram_rdata;
 
     picorv32_new #(
         .ENABLE_PCPI   (1),
@@ -149,7 +149,7 @@ module soc_top #(
         .a_addr (mem_addr[15:2]),
         .a_wdata(mem_wdata),
         .a_rdata(mem_rdata),
-        .b_en   (system_resetn && fft_sram_en),
+        .b_en   (system_resetn ? fft_sram_en : 8'b0),
         .b_we   (fft_sram_we),
         .b_addr (fft_sram_addr),
         .b_wdata(fft_sram_wdata),
