@@ -1,17 +1,19 @@
 `timescale 1ns / 1ps
 
 // Behavioral PCPI-to-SRAM regression. Set Simulation Top to tb_fft32_dit2.
-// Design sources: rtl/pcpi_dispatch.v, rtl/soc_sram_dp.v, ip/fft/fft_top.v,
-// fft4_dit4.v, fft8_dit2.v through fft1024_dit2.v, and butterfly_radix2_dit.v.
-// Add ip/fft to the Verilog include path for common_func.vh. No firmware needed.
+// Design sources: rtl/pcpi.v, rtl/soc_sram_dp.v and the fft8_sdf dependencies.
+// Add fft_twiddle_4096.hex for ROM initialization and ip/fft to the include path.
+// No CPU firmware is needed. The legacy top name is kept for existing projects.
 // The RAM instance is preloaded between commands and inspected at the edge
 // where the CPU would sample ready. Transactions use the real synchronous B port.
 // Run All and look for the final "PASS: all" line. Timing netlists are out of scope.
 module tb_fft32_dit2;
-    localparam integer MAX_N = 1024;
+    localparam integer MAX_LOG_N = 12;
+    localparam integer MAX_N = 1 << MAX_LOG_N;
     localparam integer PICO_FRAME = 28;
-    localparam integer SOURCE_WORD = 256;
-    localparam integer SEPARATE_DEST_WORD = 4096;
+    // Nonzero, distinct starting banks. Separate buffers and guards fit at N=4096.
+    localparam integer SOURCE_WORD = 261;
+    localparam integer SEPARATE_DEST_WORD = 8195;
     localparam [31:0] GUARD = 32'hb7e2_d849;
     localparam real PI = 3.14159265358979323846;
 
@@ -19,10 +21,10 @@ module tb_fft32_dit2;
     reg [31:0] pcpi_insn, pcpi_rs1, pcpi_rs2;
     wire pcpi_wait, pcpi_ready, pcpi_wr;
     wire [31:0] pcpi_rd;
-    wire sram_en;
+    wire [7:0] sram_en;
     wire [3:0] sram_we;
     wire [13:0] sram_addr;
-    wire [31:0] sram_wdata, sram_rdata;
+    wire [255:0] sram_wdata, sram_rdata;
 
     reg signed [15:0] x_real [0:MAX_N-1];
     reg signed [15:0] x_imag [0:MAX_N-1];
@@ -47,6 +49,10 @@ module tb_fft32_dit2;
         .b_wdata(sram_wdata), .b_rdata(sram_rdata)
     );
 
+    `define TB_RAM ram
+    `include "tb_fft_banked.vh"
+    `undef TB_RAM
+
     always #5 clk = ~clk;
 
     task fail;
@@ -59,16 +65,16 @@ module tb_fft32_dit2;
     endtask
 
     always @(posedge clk) begin
-        if (resetn && !active && (sram_en !== 1'b0 || pcpi_ready !== 1'b0))
+        if (resetn && !active && (sram_en !== 8'h00 || sram_we !== 4'h0 || pcpi_ready !== 1'b0))
             fail("unexpected RAM access or ready with no accepted command");
     end
 
     function integer reverse_index;
-        input integer value;
+        input integer value, width;
         integer bit_index;
         begin
             reverse_index = 0;
-            for (bit_index = 0; bit_index < frame_log2; bit_index = bit_index + 1)
+            for (bit_index = 0; bit_index < width; bit_index = bit_index + 1)
                 reverse_index = (reverse_index << 1) | ((value >> bit_index) & 1);
         end
     endfunction
@@ -86,8 +92,16 @@ module tb_fft32_dit2;
         end
     endfunction
 
-    // Nearest-integer Q15 coefficient generation for nontrivial rotations.
-    // W=1 and W=-j are handled exactly without coefficient multiplication.
+    function integer saturate17;
+        input signed [63:0] value;
+        begin
+            if (value > 65535)       saturate17 = 65535;
+            else if (value < -65536) saturate17 = -65536;
+            else                     saturate17 = value;
+        end
+    endfunction
+
+    // Round signed coefficients independently of the RTL lookup tables.
     function integer coefficient_q15;
         input real value;
         real scaled;
@@ -108,8 +122,9 @@ module tb_fft32_dit2;
         end
     endfunction
 
-    task calculate_reference;
-        integer n;
+    // Transform each column of x[M*r+c] with the 4/8-point DIT front end.
+    task calculate_front;
+        integer rows, cols, c, r, idx, row_bits;
         integer span;
         integer half_span;
         integer base;
@@ -123,12 +138,18 @@ module tb_fft32_dit2;
         reg signed [63:0] product_i;
         real angle;
         begin
-            for (n = 0; n < frame_points; n = n + 1) begin
-                ref_real[reverse_index(n)] = $signed(x_real[n]);
-                ref_imag[reverse_index(n)] = $signed(x_imag[n]);
+            row_bits = (frame_points == 4) ? 2 : 3;
+            rows = 1 << row_bits;
+            cols = frame_points / rows;
+            for (c = 0; c < cols; c = c + 1) begin
+                for (r = 0; r < rows; r = r + 1) begin
+                    idx = c*rows + reverse_index(r, row_bits);
+                    ref_real[idx] = $signed(x_real[r*cols + c]);
+                    ref_imag[idx] = $signed(x_imag[r*cols + c]);
+                end
             end
 
-            for (span = 2; span <= frame_points; span = span * 2) begin
+            for (span = 2; span <= rows; span = span * 2) begin
                 half_span = span / 2;
                 for (base = 0; base < frame_points; base = base + span) begin
                     for (j = 0; j < half_span; j = j + 1) begin
@@ -187,6 +208,72 @@ module tb_fft32_dit2;
                 end
             end
 
+        end
+    endtask
+
+    // Cross rotation uses a Q1.15 coefficient. Identity is exact on p=0 or c=0.
+    task rotate_columns;
+        integer c, p, idx;
+        reg signed [63:0] ar, ai, wr, wi;
+        real angle;
+        begin
+            for (c = 1; c < frame_points/8; c = c + 1) begin
+                for (p = 1; p < 8; p = p + 1) begin
+                    idx = 8*c + p;
+                    ar = ref_real[idx];
+                    ai = ref_imag[idx];
+                    angle = 2.0 * PI * p * c / frame_points;
+                    wr = saturate16(coefficient_q15($cos(angle)));
+                    wi = saturate16(coefficient_q15(-$sin(angle)));
+                    ref_real[idx] = saturate17((ar*wr - ai*wi) >>> 15);
+                    ref_imag[idx] = saturate17((ar*wi + ai*wr) >>> 15);
+                end
+            end
+        end
+    endtask
+
+    // Model DIF in batch order, independently of the streaming feedback timing.
+    // Keep the full difference through rotation. The final shift includes /2.
+    task calculate_sdf;
+        integer m, span, base, j, p, a, b;
+        reg signed [63:0] ar, ai, br, bi, dr, di, wr, wi;
+        real angle;
+        begin
+            m = frame_points / 8;
+            for (span = m; span >= 2; span = span / 2) begin
+                for (j = 0; j < span/2; j = j + 1) begin
+                    angle = 2.0 * PI * j / span;
+                    // SDF coefficients use 17 bits, so +32768 is representable.
+                    wr = coefficient_q15($cos(angle));
+                    wi = coefficient_q15(-$sin(angle));
+                    for (base = 0; base < m; base = base + span) begin
+                        for (p = 0; p < 8; p = p + 1) begin
+                            a = 8*(base + j) + p;
+                            b = a + 8*(span/2);
+                            ar = ref_real[a];
+                            ai = ref_imag[a];
+                            br = ref_real[b];
+                            bi = ref_imag[b];
+                            dr = ar - br;
+                            di = ai - bi;
+                            ref_real[a] = (ar + br) >>> 1;
+                            ref_imag[a] = (ai + bi) >>> 1;
+                            ref_real[b] = saturate17((dr*wr - di*wi) >>> 16);
+                            ref_imag[b] = saturate17((dr*wi + di*wr) >>> 16);
+                        end
+                    end
+                end
+            end
+        end
+    endtask
+
+    task calculate_reference;
+        begin
+            calculate_front;
+            if (frame_points > 8) begin
+                rotate_columns;
+                calculate_sdf;
+            end
         end
     endtask
 
@@ -256,10 +343,8 @@ module tb_fft32_dit2;
                         x_real[n] = 16'sd16384;
                 end
                 26, 27: begin
-                    // Both 16-point child FFTs produce A+jA in bin 4:
-                    // each sees a quarter-turn tone (A+jA)*j**m. The top
-                    // W=(23170-j23170)/32768 rotates the odd child's bin.
-                    // Before limiting, the scaled real code is +39552/-39553.
+                    // At p=4 the rotated columns alternate A+jA and a purely
+                    // real term. Bin 4 must saturate after the four-point DIF.
                     amplitude = (id == 26) ? 32767 : -32767;
                     for (n = 0; n < frame_points; n = n + 1) begin
                         case ((n / 2) % 4)
@@ -294,8 +379,13 @@ module tb_fft32_dit2;
 
     function [31:0] expected_word;
         input integer bin;
+        integer idx;
         begin
-            expected_word = {ref_imag[bin][15:0], ref_real[bin][15:0]};
+            // DIF produces time groups in bit-reversed order. Keep p natural.
+            idx = bin;
+            if (frame_points > 8)
+                idx = 8*reverse_index(bin/8, frame_log2 - 3) + (bin % 8);
+            expected_word = {saturate16(ref_imag[idx]), saturate16(ref_real[idx])};
         end
     endfunction
 
@@ -316,12 +406,12 @@ module tb_fft32_dit2;
             impulse_re = 8192 / frame_points;
             impulse_im = -4096 / frame_points;
             for (k = 0; k < frame_points; k = k + 1) begin
-                observed = ram.mem[dest_word+k];
+                observed = read_ram_word(dest_word + k);
                 if (observed !== expected_word(k)) begin
                     $display("bin=%0d RAM=%h expected=%h", k, observed, expected_word(k));
                     fail("FFT result in RAM at ready");
                 end
-                if (dest_word != SOURCE_WORD && ram.mem[SOURCE_WORD+k] !== input_word(k))
+                if (dest_word != SOURCE_WORD && read_ram_word(SOURCE_WORD+k) !== input_word(k))
                     fail("non-overlapping source changed");
 
                 // Closed-form checks independent of the bit-exact model.
@@ -339,8 +429,8 @@ module tb_fft32_dit2;
                             fail("negative saturation");
                 endcase
             end
-            if (ram.mem[SOURCE_WORD-1] !== GUARD || ram.mem[SOURCE_WORD+frame_points] !== GUARD ||
-                ram.mem[dest_word-1] !== GUARD || ram.mem[dest_word+frame_points] !== GUARD)
+            if (read_ram_word(SOURCE_WORD-1) !== GUARD || read_ram_word(SOURCE_WORD+frame_points) !== GUARD ||
+                read_ram_word(dest_word-1) !== GUARD || read_ram_word(dest_word+frame_points) !== GUARD)
                 fail("buffer guard word changed");
         end
     endtask
@@ -348,7 +438,9 @@ module tb_fft32_dit2;
     task run_frame;
         input integer exponent, id;
         input in_place;
-        integer k, cycles, reads, writes, previous_read;
+        integer k, cycles, reads, writes, previous_read, beats, offset, lane;
+        reg [7:0] mask;
+        reg [31:0] actual;
         reg finished;
         begin
             // Drive only on falling edges. A single low-valid sampling edge
@@ -357,18 +449,20 @@ module tb_fft32_dit2;
             frame_log2 = exponent;
             frame_points = 1 << exponent;
             frame_id = id;
+            beats = frame_beats(frame_points);
+            mask = (frame_points == 4) ? 8'h0f : 8'hff;
             dest_word = in_place ? SOURCE_WORD : SEPARATE_DEST_WORD;
             prepare_frame(id);
             calculate_reference;
             for (k = 0; k < frame_points; k = k + 1) begin
-                ram.mem[SOURCE_WORD+k] = input_word(k);
+                write_ram_word(SOURCE_WORD+k, input_word(k));
                 if (!in_place)
-                    ram.mem[dest_word+k] = 32'hdead_beef;
+                    write_ram_word(dest_word+k, 32'hdead_beef);
             end
-            ram.mem[SOURCE_WORD-1] = GUARD;
-            ram.mem[SOURCE_WORD+frame_points] = GUARD;
-            ram.mem[dest_word-1] = GUARD;
-            ram.mem[dest_word+frame_points] = GUARD;
+            write_ram_word(SOURCE_WORD-1, GUARD);
+            write_ram_word(SOURCE_WORD+frame_points, GUARD);
+            write_ram_word(dest_word-1, GUARD);
+            write_ram_word(dest_word+frame_points, GUARD);
 
             pcpi_insn = fft_instruction(exponent);
             pcpi_rs1 = SOURCE_WORD * 4;
@@ -392,52 +486,73 @@ module tb_fft32_dit2;
                     fail("unknown PCPI handshake");
                 if (pcpi_wr !== 1'b0)
                     fail("unexpected write to a CPU register");
-                if (previous_read >= 0 && sram_rdata !== input_word(previous_read)) begin
-                    $display("sample=%0d SRAM=%h expected=%h", previous_read,
-                             sram_rdata, input_word(previous_read));
-                    fail("synchronous read data mismatch");
+                if ((^{sram_en, sram_we}) === 1'bx)
+                    fail("unknown SRAM control");
+                // Check the previous read even after READ has switched to WRITE.
+                if (previous_read >= 0) begin
+                    for (lane = 0; lane < 8; lane = lane + 1) begin
+                        if (mask[lane]) begin
+                            k = previous_read + lane;
+                            actual = sram_rdata[32*lane +: 32];
+                            if (actual !== input_word(k)) begin
+                                $display("sample=%0d lane=%0d SRAM=%h expected=%h",
+                                         k, lane, actual, input_word(k));
+                                fail("synchronous read data mismatch");
+                            end
+                        end
+                    end
+                    previous_read = -1;
                 end
-                previous_read = -1;
 
                 if (pcpi_ready) begin
-                    if (reads != frame_points || writes != frame_points) begin
-                        $display("accepted reads=%0d writes=%0d expected=%0d", reads, writes, frame_points);
+                    if (reads != beats || writes != beats) begin
+                        $display("read beats=%0d write beats=%0d expected=%0d", reads, writes, beats);
                         fail("ready before all expected transfers");
                     end
-                    if (sram_en !== 1'b0)
-                        fail("unexpected SRAM access at ready");
+                    if (sram_en != 8'h00 || sram_we != 4'h0 || pcpi_wait)
+                        fail("unexpected SRAM access or wait at ready");
                     check_completed_frame;
                     finished = 1;
                 end else begin
-                    if ((reads != 0 || cycles >= 16 || sram_en === 1'b1) && pcpi_wait !== 1'b1)
+                    if (cycles > 1 && !pcpi_wait)
                         fail("PCPI wait missing during the command");
-                    case (sram_en)
-                        1'b0: begin end
-                        1'b1: begin
-                            case (sram_we)
-                                4'b0000: begin
-                                    if (writes != 0 || reads >= frame_points ||
-                                        sram_addr !== SOURCE_WORD + reads)
-                                        fail("unexpected read count, order or address");
-                                    previous_read = reads;
-                                    reads = reads + 1;
-                                end
-                                4'b1111: begin
-                                    if (reads != frame_points || writes >= frame_points ||
-                                        sram_addr !== dest_word + writes)
-                                        fail("unexpected write count, order or address");
-                                    if (sram_wdata !== expected_word(writes)) begin
-                                        $display("bin=%0d bus=%h expected=%h", writes,
-                                                 sram_wdata, expected_word(writes));
-                                        fail("incorrect data on SRAM write");
+                    if (sram_en == 8'h00) begin
+                        if (sram_we != 4'h0) fail("write strobe with no lanes enabled");
+                        if ((reads > 0 && reads < beats) || (writes > 0 && writes < beats))
+                            fail("gap inside a contiguous SRAM burst");
+                    end else begin
+                        if (sram_en !== mask || !pcpi_wait)
+                            fail("incorrect lane mask or missing wait");
+                        case (sram_we)
+                            4'h0: begin
+                                offset = read_offset(frame_points, reads);
+                                if (writes != 0 || reads >= beats ||
+                                    sram_addr !== SOURCE_WORD + offset)
+                                    fail("unexpected read count, order or address");
+                                previous_read = offset;
+                                reads = reads + 1;
+                            end
+                            4'hf: begin
+                                offset = write_offset(frame_points, writes);
+                                if (reads != beats || writes >= beats ||
+                                    sram_addr !== dest_word + offset)
+                                    fail("unexpected write count, order or address");
+                                for (lane = 0; lane < 8; lane = lane + 1) begin
+                                    if (mask[lane]) begin
+                                        k = offset + lane;
+                                        actual = sram_wdata[32*lane +: 32];
+                                        if (actual !== expected_word(k)) begin
+                                            $display("bin=%0d lane=%0d bus=%h expected=%h",
+                                                     k, lane, actual, expected_word(k));
+                                            fail("incorrect data on SRAM write");
+                                        end
                                     end
-                                    writes = writes + 1;
                                 end
-                                default: fail("partial or unknown SRAM byte enables");
-                            endcase
-                        end
-                        default: fail("unknown SRAM enable");
-                    endcase
+                                writes = writes + 1;
+                            end
+                            default: fail("partial SRAM byte enables");
+                        endcase
+                    end
                 end
             end
 
@@ -445,7 +560,7 @@ module tb_fft32_dit2;
             pcpi_valid = 0;
             active = 0;
             completed = completed + 1;
-            $display("PASS frame=%0d N=%0d in_place=%0d reads=%0d writes=%0d cycles=%0d",
+            $display("PASS frame=%0d N=%0d in_place=%0d read_beats=%0d write_beats=%0d cycles=%0d",
                      frame_id, frame_points, in_place, reads, writes, cycles);
         end
     endtask
@@ -480,31 +595,40 @@ module tb_fft32_dit2;
         frame_points = 0;
         seed = 32'h13579bdf;
         repeat (5) @(negedge clk);
+        for (pattern = 0; pattern < 512; pattern = pattern + 1)
+            if (^dut.core.u_twiddle_rom.rom[pattern] === 1'bx)
+                fail("twiddle ROM is X/Z, check fft_twiddle_4096.hex");
         resetn = 1;
 
         try_unsupported(fft_instruction(1));
-        try_unsupported(fft_instruction(11));
+        try_unsupported(fft_instruction(MAX_LOG_N + 1));
         try_unsupported(fft_instruction(5) | 32'h0000_1000);
+        pcpi_rs1 = 32'h0000_0002;              // not word-aligned
+        try_unsupported(fft_instruction(2));
+        pcpi_rs1 = 0;
+        pcpi_rs2 = 32'h0000_fff4;              // only three words left
+        try_unsupported(fft_instruction(2));
+        pcpi_rs2 = 0;
 
         // Run the original vectors first to preserve the seeded random stream.
         for (pattern = 0; pattern <= PICO_FRAME; pattern = pattern + 1)
             run_frame(5, pattern, (pattern % 2) == 0);
 
-        for (size_log2 = 2; size_log2 <= 10; size_log2 = size_log2 + 1) begin
+        for (size_log2 = 2; size_log2 <= MAX_LOG_N; size_log2 = size_log2 + 1) begin
             if (size_log2 != 5) begin
                 run_frame(size_log2, 1, 1'b1);   // closed-form complex impulse
                 run_frame(size_log2, 4, 1'b0);   // shifted impulse, distinct source/destination
                 run_frame(size_log2, 18, 1'b1);  // nonsymmetric full-range complex data
             end
         end
-        run_frame(2, 4, 1'b0);                  // 1024 -> 4 -> 32 without reset
+        run_frame(2, 4, 1'b0);                  // 4096 -> 4 -> 32 without reset
         run_frame(5, PICO_FRAME, 1'b1);
         repeat (8) @(posedge clk);
-        if (pcpi_wait !== 1'b0 || pcpi_ready !== 1'b0 || sram_en !== 1'b0)
+        if (pcpi_wait !== 1'b0 || pcpi_ready !== 1'b0 || sram_en !== 8'h00)
             fail("handshake or memory interface remained active after completion");
-        if (completed != 55)
+        if (completed != (PICO_FRAME + 1) + 3*(MAX_LOG_N - 2) + 2)
             fail("unexpected completed frame count");
-        $display("PASS: all %0d frames matched FFT/N at PCPI completion (N=4..1024).", completed);
+        $display("PASS: all %0d frames matched the SDF reference at PCPI completion (N=4..%0d).", completed, MAX_N);
         $finish;
     end
 endmodule
