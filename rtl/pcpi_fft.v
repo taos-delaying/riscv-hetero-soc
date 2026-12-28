@@ -2,7 +2,7 @@
 
 // 一次处理一帧 FFT。CPU 传入字节地址，64 KiB SRAM 的 B 口使用字地址。
 // 硬件位宽固定按 4096 点设计。保留 MAX_N，允许上层限制可接收的点数。
-module pcpi_dispatch #(
+module pcpi_fft #(
     parameter integer MAX_N = 4096
 ) (
     input  wire         clk,

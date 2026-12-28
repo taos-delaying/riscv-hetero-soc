@@ -1,5 +1,5 @@
 # Run from the project root with: make -C sw FFT_POINTS=1024 FFT_IMPL=sw.
-# FFT_POINTS defaults to 32; FFT_IMPL can be sw or hw.
+# FFT_POINTS defaults to 32; FFT_IMPL can be sw (NMSIS), matched (C) or hw.
 # Build a complete RAM-resident firmware image for the current soc_top.
 .DEFAULT_GOAL := all
 .DELETE_ON_ERROR:
@@ -11,6 +11,7 @@ RISCV_CC = $(TOOLCHAIN_PREFIX)gcc
 RISCV_AR = $(TOOLCHAIN_PREFIX)ar
 RISCV_OBJCOPY = $(TOOLCHAIN_PREFIX)objcopy
 PYTHON ?= python3
+HOST_CC ?= cc
 
 PROJECT_ROOT := $(abspath ..)
 SW_DIR := $(PROJECT_ROOT)/sw
@@ -19,8 +20,10 @@ MAKEHEX := $(PROJECT_ROOT)/ip/picorv32/firmware/makehex.py
 LINKER_SCRIPT := $(SW_DIR)/soc.ld
 
 ifneq ($(FFT_IMPL),sw)
+ifneq ($(FFT_IMPL),matched)
 ifneq ($(FFT_IMPL),hw)
-$(error FFT_IMPL must be sw or hw)
+$(error FFT_IMPL must be sw, matched or hw)
+endif
 endif
 endif
 
@@ -64,6 +67,10 @@ NMSIS_SOURCES := \
 	CommonTables/riscv_const_structs.c \
 	CommonTables/riscv_common_tables.c
 NMSIS_OBJECTS := $(addprefix $(BUILD_DIR)/nmsis/,$(NMSIS_SOURCES:.c=.o))
+else ifeq ($(FFT_IMPL),matched)
+BACKEND_SOURCE := $(SW_DIR)/fft_matched.c
+BACKEND_INCLUDES := $(PUBLIC_INCLUDES) -DFFT_POINTS=$(FFT_POINTS)
+NMSIS_OBJECTS :=
 else
 BACKEND_SOURCE := $(SW_DIR)/fft$(FFT_POINTS)_hw.c
 BACKEND_INCLUDES := $(PUBLIC_INCLUDES)
@@ -79,6 +86,17 @@ all: $(ELF) $(HEX)
 library: $(LIBRARY)
 elf: $(ELF)
 hex: $(HEX)
+
+# Native verification is independent of the RISC-V toolchain and of Vivado.
+.PHONY: test-matched
+test-matched:
+	mkdir -p $(PROJECT_ROOT)/build/host
+	set -e; for n in 32 1024; do \
+		lib="$(PROJECT_ROOT)/build/host/fft_$$n.so"; \
+		$(HOST_CC) -std=c99 -O2 -Wall -Wextra -fPIC -shared -DFFT_POINTS=$$n \
+			$(SW_DIR)/fft_matched.c -o "$$lib"; \
+		$(PYTHON) $(SW_DIR)/tests/test_matched.py "$$lib" $$n; \
+	done
 
 $(BACKEND_OBJECT): $(BACKEND_SOURCE) $(BACKEND_HEADER) Makefile
 	mkdir -p $(dir $@)

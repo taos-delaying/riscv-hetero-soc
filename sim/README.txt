@@ -6,13 +6,14 @@
 
 一、测试模式与参数
 ------------------
-tb_soc_fft 默认使用 FIRMWARE_IMPL="hw" 和 FFT_POINTS=1024。
-三种模式共用同一个仿真顶层，均保留 64 KiB 的 8-bank 共享 SRAM。
+仿真顶层为 tb_soc_fft。选择 FIRMWARE_IMPL 和 FFT_POINTS 后重新启动行为仿真。
+四种模式均保留 64 KiB 的 8-bank 共享 SRAM。
 
   "directed" 由测试台生成程序，CPU 连续发出 16、32、4、8、128 和 1024 点指令。
              不依赖 firmware.hex 或 firmware.map，仍需要旋转因子 ROM 文件。
              FFT_POINTS 不改变这六条指令的点数。定向用例不用于性能比较。
-  "sw"       CPU 执行软件 FFT，预期硬件 FFT 完成次数为 0。
+  "sw"       CPU 执行 NMSIS 库 FFT，预期硬件 FFT 完成次数为 0。
+  "matched"  CPU 执行与 FFT8-SDF 同算法的定点 C 版本，预期硬件 FFT 完成次数为 0。
   "hw"       CPU 调用 PCPI FFT，预期硬件 FFT 完成次数为 1。
 
 在 tb_soc_fft.sv 开头设置参数，保存后重新启动行为仿真：
@@ -23,17 +24,19 @@ tb_soc_fft 默认使用 FIRMWARE_IMPL="hw" 和 FFT_POINTS=1024。
               无论是否逐项打印，始终检查全部 FFT_POINTS 个输出。
               1024 点默认只打印成功摘要与错误项；需要完整输出时设为 1。
   MAX_CYCLES：directed 默认 2048；32 点固件默认 1000000；
-              1024 点固件默认 10000000。均包含完成后的 128 周期观察窗口，
+              1024 点 matched 默认 50000000，其他 1024 点固件默认 10000000。
+              均包含完成后的 128 周期观察窗口，
               可以显式覆盖；默认值不是已实测足够的运行上限。
 
 二、固件、MAP 与内存
 -------------------
-先按 sw/README.txt 的构建说明，分别生成同一点数的 sw、hw 固件。
+先按 sw/README.txt 构建同一点数的 matched 和 hw 固件。sw 用于库基线。
 旧 32 点固件也需要重新构建，以提供新的 fft_points 状态符号。
 TB 根据 FFT_POINTS 和 FIRMWARE_IMPL 自动读取：
   build/fft1024/sw/firmware.hex 与 firmware.map
+  build/fft1024/matched/firmware.hex 与 firmware.map
   build/fft1024/hw/firmware.hex 与 firmware.map
-选择 FFT_POINTS=32 时对应 build/fft32/sw 和 build/fft32/hw。
+选择 FFT_POINTS=32 时从 build/fft32/ 下的对应目录读取。
 不要只把旧 32 点文件复制或改名为 1024 点文件。
 每一组 HEX/MAP 必须来自同一次构建；切换点数或后端后使用对应目录。
 ELF 可用于软件调试，不需要作为 HDL 仿真源文件添加。
@@ -99,18 +102,17 @@ pcpi_dispatch 只启用 rtl/pcpi.v 的定义，避免同时启用 pcpi_dispatch.
 四、运行 1024 点软件版，再运行硬件版
 ----------------------------------
 软件版：关闭已有仿真，在 tb_soc_fft.sv 中设置并保存：
-  FIRMWARE_IMPL = "sw"
+  FIRMWARE_IMPL = "matched"
   FFT_POINTS = 1024
-保持 MAX_CYCLES 的默认表达式时上限为 10000000，PRINT_BINS 默认为 0。
-确认 build/fft1024/sw 下有同次构建的 HEX/MAP。
+保持 MAX_CYCLES 的默认表达式时上限为 50000000，PRINT_BINS 默认为 0。
+确认 build/fft1024/matched 下有同次构建的 HEX/MAP。
 点击 Flow Navigator -> Simulation -> Run Simulation -> Run Behavioral Simulation。
 Vivado 会编译并展开设计，打开仿真界面；按需点击 Run All，直到 PASS 或 FAIL。
-时钟周期为 10 ns，10000000 周期对应约 100 ms 仿真时间，
-不代表实际等待的墙钟时间，也不代表布局布线后已经达到 100 MHz。
+时钟周期为 10 ns。超时上限按仿真周期计算，与电脑上等待的时间无关。
 
 软件版预期输出格式：
-  [SOC FFT PERF] mode=sw N=1024 fft_cycles=实际周期数
-  [SOC FFT PASS] mode=sw N=1024 program_cycles=实际周期数 fft_done_count=0
+  [SOC FFT PERF] mode=matched N=1024 fft_cycles=实际周期数
+  [SOC FFT PASS] mode=matched N=1024 program_cycles=实际周期数 fft_done_count=0
 
 硬件版：Close Simulation，把 FIRMWARE_IMPL 改为 "hw"，FFT_POINTS 保持 1024。
 确认 build/fft1024/hw 的文件配对，保存后重新打开 Run Behavioral Simulation，
@@ -133,7 +135,8 @@ TB 检查全部输出、完成标志、trap、访存错误、完成次数和 fft
 单一常量输入的通过不能代替对其他输入、连续调用和数值误差的验证。
 
 性能比较使用两条 PERF 行中的 fft_cycles：
-  加速比 = 软件版 fft_cycles / 硬件版 fft_cycles
+  同算法加速比 = matched 的 fft_cycles / hw 的 fft_cycles
+  NMSIS 库基线加速比 = sw 的 fft_cycles / hw 的 fft_cycles
 同一输入的准备在计时之外，两版在同一统一函数调用前后读取 CPU 周期计数器。
 fft_cycles 包含调用/返回和计时读取开销，没有扣除空区间基线；
 硬件版还包含 PCPI 控制和 SRAM 访问。1024 点对应 B 口 128 拍读、128 拍写。

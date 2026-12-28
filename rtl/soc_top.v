@@ -12,7 +12,9 @@ module soc_top #(
     input  wire resetn,
     output wire trap,
     output wire mem_fault,
-    output wire fft_done
+    output wire fft_done,
+    output wire gemv_done,
+    output wire gemv_error
 );
     // Assert external reset across at least one rising clock edge.
     // Delay release so CPU, dispatcher and memory bridge share several reset
@@ -47,7 +49,31 @@ module soc_top #(
     wire [ 3:0] fft_sram_we;
     wire [13:0] fft_sram_addr;
     wire [255:0] fft_sram_wdata;
-    wire [255:0] fft_sram_rdata;
+    wire [255:0] b_rdata;
+
+    wire [7:0]   gemv_sram_en;
+    wire [3:0]   gemv_sram_we;
+    wire [13:0]  gemv_sram_addr;
+    wire [255:0] gemv_sram_wdata;
+
+    // FFT PCPI
+    wire        fft_wr;
+    wire [31:0] fft_rd;
+    wire        fft_wait;
+    wire        fft_ready;
+
+    // GEMV PCPI
+    wire        gemv_wr;
+    wire [31:0] gemv_rd;
+    wire        gemv_wait;
+    wire        gemv_ready;
+
+    wire        gemv_active;
+    
+    assign pcpi_ready = gemv_active ? gemv_ready : fft_ready;
+    assign pcpi_wait = gemv_active ? gemv_wait : fft_wait;
+    assign pcpi_wr = gemv_active ? gemv_wr : fft_wr;
+    assign pcpi_rd = gemv_active ? gemv_rd : fft_rd;
 
     picorv32_new #(
         .ENABLE_PCPI   (1),
@@ -87,22 +113,43 @@ module soc_top #(
         .trace_data  ()
     );
 
-    pcpi_dispatch fft (
+    pcpi_fft fft (
         .clk         (clk),
         .resetn      (system_resetn),
         .pcpi_valid  (pcpi_valid),
         .pcpi_insn   (pcpi_insn),
         .pcpi_rs1    (pcpi_rs1),
         .pcpi_rs2    (pcpi_rs2),
-        .pcpi_wr     (pcpi_wr),
-        .pcpi_rd     (pcpi_rd),
-        .pcpi_wait   (pcpi_wait),
-        .pcpi_ready  (pcpi_ready),
+        .pcpi_wr     (fft_wr),
+        .pcpi_rd     (fft_rd),
+        .pcpi_wait   (fft_wait),
+        .pcpi_ready  (fft_ready),
         .sram_en     (fft_sram_en),
         .sram_we     (fft_sram_we),
         .sram_addr   (fft_sram_addr),
         .sram_wdata  (fft_sram_wdata),
-        .sram_rdata  (fft_sram_rdata)
+        .sram_rdata  (b_rdata)
+    );
+
+    pcpi_gemv gemv (
+        .clk         (clk),
+        .resetn      (system_resetn),
+        .pcpi_valid  (pcpi_valid),
+        .pcpi_insn   (pcpi_insn),
+        .pcpi_rs1    (pcpi_rs1),
+        .pcpi_rs2    (pcpi_rs2),
+        .pcpi_wr     (gemv_wr),
+        .pcpi_rd     (gemv_rd),
+        .pcpi_wait   (gemv_wait),
+        .pcpi_ready  (gemv_ready),
+        .gemv_done   (gemv_done),
+        .gemv_error  (gemv_error),
+        .active      (gemv_active),
+        .sram_en     (gemv_sram_en),
+        .sram_we     (gemv_sram_we),
+        .sram_addr   (gemv_sram_addr),
+        .sram_wdata  (gemv_sram_wdata),
+        .sram_rdata  (b_rdata)
     );
 
     // Native CPU valid/ready -> synchronous RAM port A.
@@ -138,7 +185,7 @@ module soc_top #(
     // mem_fault is a system-level fault: an unmapped CPU request is left
     // unacknowledged until reset. It is not an exception injected into the CPU.
     assign trap = cpu_trap || cpu_mem_fault;
-    assign fft_done = system_resetn && pcpi_valid && pcpi_ready;
+    assign fft_done = system_resetn && pcpi_valid && fft_ready;
 
     soc_sram_dp #(
         .INIT_FILE(MEM_INIT_FILE)
@@ -149,10 +196,10 @@ module soc_top #(
         .a_addr (mem_addr[15:2]),
         .a_wdata(mem_wdata),
         .a_rdata(mem_rdata),
-        .b_en   (system_resetn ? fft_sram_en : 8'b0),
-        .b_we   (fft_sram_we),
-        .b_addr (fft_sram_addr),
-        .b_wdata(fft_sram_wdata),
-        .b_rdata(fft_sram_rdata)
+        .b_en   (system_resetn ? (gemv_sram_en | fft_sram_en) : 8'b0),//如果将来改为非阻塞式架构，这里就必须重新设计仲裁逻辑
+        .b_we   (gemv_active ? gemv_sram_we : fft_sram_we),
+        .b_addr (gemv_active ? gemv_sram_addr : fft_sram_addr),
+        .b_wdata(gemv_active ? gemv_sram_wdata : fft_sram_wdata),
+        .b_rdata(b_rdata)//b_rdata相比于gemv_active晚了一拍
     );
 endmodule
