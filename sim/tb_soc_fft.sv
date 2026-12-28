@@ -1,16 +1,17 @@
 `timescale 1ns / 1ps
 
 // directed 通过内建程序连续执行 16、32、4、8、128 和 1024 点 FFT，无需 CPU 固件文件。
-// sw / hw 从 build/fft<FFT_POINTS> 加载固件和 MAP，检查结果及调用周期。
+// sw (NMSIS) / matched (同算法 C) / hw 从各自目录加载固件和 MAP。
 // 设计使用 rtl/pcpi.v 的 pcpi_dispatch、8-bank SRAM 和 fft8_sdf。
 // ip/fft 加入 include 路径，并将 fft_twiddle_4096.hex 加入工程供 ROM 初始化。
 // 本文件为 SystemVerilog，仿真顶层为 tb_soc_fft。
 module tb_soc_fft #(
-    parameter FIRMWARE_IMPL = "hw",
+    parameter FIRMWARE_IMPL = "matched",
     parameter PROJECT_ROOT = "D:/taosh/Documents/vivado/riscv-hetero-soc",
     parameter integer FFT_POINTS = 1024,
     parameter bit PRINT_BINS = (FFT_POINTS == 32),
     parameter integer MAX_CYCLES = (FIRMWARE_IMPL == "directed") ? 2048 :
+                                   (FIRMWARE_IMPL == "matched" && FFT_POINTS == 1024) ? 50000000 :
                                    ((FFT_POINTS == 1024) ? 10000000 : 1000000)
 ) ();
 
@@ -540,7 +541,7 @@ module tb_soc_fft #(
                 if (accepted_fft) begin
                     fft_done_count = fft_done_count + 1;
                     $display("[SOC FFT] FFT completion at cycle %0d", cycles);
-                    if (mode == "sw" || (mode == "hw" && fft_done_count > 1))
+                    if (mode == "sw" || mode == "matched" || (mode == "hw" && fft_done_count > 1))
                         fail("Unexpected hardware FFT completion for the selected firmware");
                     // 上一拍或更早的写回必须已进入 RAM，不能依赖当前拍的 NBA 更新。
                     if (mode == "hw") begin
@@ -623,8 +624,8 @@ module tb_soc_fft #(
     endtask
 
     initial begin
-        if (mode != "directed" && mode != "sw" && mode != "hw")
-            fail("FIRMWARE_IMPL must be directed, sw or hw");
+        if (mode != "directed" && mode != "sw" && mode != "matched" && mode != "hw")
+            fail("FIRMWARE_IMPL must be directed, sw, matched or hw");
         if (mode != "directed" && FFT_POINTS != 32 && FFT_POINTS != 1024)
             fail("Firmware modes support FFT_POINTS=32 or 1024");
         if (MAX_CYCLES <= POST_DONE_CYCLES)
@@ -666,7 +667,7 @@ module tb_soc_fft #(
 
         repeat (10) @(posedge clk);
         @(negedge clk);
-        if (mode != "sw") begin
+        if (mode == "hw" || mode == "directed") begin
             for (word_index = 0; word_index < 512; word_index = word_index + 1)
                 if (^dut.fft.core.u_twiddle_rom.rom[word_index] === 1'bx)
                     fail($sformatf("Twiddle ROM[%0d] is X/Z. Check fft_twiddle_4096.hex", word_index));
